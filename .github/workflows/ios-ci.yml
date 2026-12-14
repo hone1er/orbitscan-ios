@@ -1,0 +1,84 @@
+name: iOS Companion CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    name: XcodeGen + iOS Build & Hygiene
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Swift syntax (swiftc -parse)
+        run: |
+          swiftc -parse Sources/*.swift
+
+      - name: Verify SPDX MPL-2.0 headers & zero PII/secrets
+        run: |
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          root = Path(".")
+          swift_files = sorted((root / "Sources").glob("*.swift"))
+          assert swift_files, "No Swift files found in Sources/"
+          for sf in swift_files:
+              first_line = sf.read_text(encoding="utf-8").splitlines()[0]
+              assert first_line == "// SPDX-License-Identifier: MPL-2.0", (
+                  f"{sf} missing MPL-2.0 SPDX header: {first_line!r}"
+              )
+
+          lic = (root / "LICENSE").read_text(encoding="utf-8")
+          assert "Mozilla Public License Version 2.0" in lic
+          assert "Exhibit B" in lic
+
+          forbidden = [
+              ("macos_home", re.compile(r"/" + r"Users/[A-Za-z0-9._-]+/")),
+              ("linux_home", re.compile(r"/" + r"home/[A-Za-z0-9._-]+/")),
+              ("private_key", re.compile("-----BEGIN " + r"(?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?" + "PRIVATE KEY-----")),
+              ("lan_ip", re.compile(r"\b(?:192\.168|10\.\d+)\.\d+\.\d+\b")),
+              ("github_pat", re.compile(r"\bghp_[A-Za-z0-9]{20,}\b")),
+          ]
+          for path in root.rglob("*"):
+              if ".git" in path.parts or not path.is_file():
+                  continue
+              if path.name == "ios-ci.yml":
+                  continue
+              try:
+                  text = path.read_text(encoding="utf-8")
+              except UnicodeDecodeError:
+                  continue
+              for label, pat in forbidden:
+                  if pat.search(text):
+                      raise SystemExit(f"Hygiene failure [{label}] in {path}")
+          print(f"Verified {len(swift_files)} Swift files + LICENSE + OSS hygiene OK")
+          PY
+
+      - name: Validate Info.plist
+        run: plutil -lint Info.plist
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate --spec project.yml
+
+      - name: Build iOS Simulator target (unsigned)
+        run: |
+          xcodebuild \
+            -project OrbitScanCompanion.xcodeproj \
+            -scheme OrbitScanCompanion \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO \
+            build

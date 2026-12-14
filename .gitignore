@@ -1,0 +1,52 @@
+# OrbitScan iOS Companion — .gitignore
+
+# Xcode generated project & build artifacts (project.yml + Info.plist are source of truth)
+*.xcodeproj/
+*.xcworkspace/
+build/
+DerivedData/
+.build/
+.swiftpm/
+**/xcuserdata/
+*.xcscmblueprint
+*.xccheckout
+*.moved-aside
+*.pbxuser
+!default.pbxuser
+*.mode1v3
+!default.mode1v3
+*.mode2v3
+!default.mode2v3
+*.perspectivev3
+!default.perspectivev3
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Signing, certificates & secrets (NEVER commit!)
+*.p12
+*.mobileprovision
+*.cer
+*.pem
+*.key
+*.crt
+.env
+.env.*
+
+# Keep app Info.plist & XcodeGen spec tracked
+!Info.plist
+!project.yml
+
+# macOS & editor artifacts
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

@@ -103,9 +103,14 @@ final class PrecisionCameraController: NSObject, ObservableObject {
     @Published var proRAWSupported = false
     @Published var useAppleProRAW = false
     @Published var lidarAvailable = false
-    @Published var depthCaptureEnabled = true {
-        didSet { updateResolution() }
+    /// Off by default: full-resolution photos give more surface detail, and the calibration mat gives the size.
+    @Published var depthCaptureEnabled = UserDefaults.standard.bool(forKey: depthStorageKey) {
+        didSet {
+            UserDefaults.standard.set(depthCaptureEnabled, forKey: Self.depthStorageKey)
+            updateResolution()
+        }
     }
+    private static let depthStorageKey = "org.orbitscan.ios.depthCapture.v1"
     @Published var liveCenterDepthMeters: Float?
     @Published var isCapturingBracket = false
     @Published var torchEnabled = false

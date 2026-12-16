@@ -45,8 +45,8 @@ struct ManualCameraControlsSheet: View {
                     if camera.lidarAvailable {
                         Toggle("Attach LiDAR / Depth Map", isOn: $camera.depthCaptureEnabled)
                         Text(camera.depthCaptureEnabled
-                             ? "Photos are 12 MP while depth is on. Turn it off for full resolution."
-                             : "Photos are full resolution, without a depth map.")
+                             ? "Photos are 12 MP while depth is on. Useful without the calibration mat, to help judge size."
+                             : "Photos are full resolution, for the most detail. Best with the calibration mat.")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     } else {

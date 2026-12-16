@@ -7,7 +7,6 @@ struct ConnectionSheetView: View {
     @ObservedObject var discovery: StudioDiscoveryManager
 
     @Binding var hubURL: String
-    @Binding var sessionId: String
     @Binding var certPinSHA256: String
     @Binding var apiToken: String
 
@@ -19,6 +18,15 @@ struct ConnectionSheetView: View {
     var body: some View {
         NavigationStack {
             Form {
+                if sync.isConnected {
+                    Section {
+                        LabeledContent("Project", value: sync.studioScanName ?? "—")
+                        LabeledContent("Delay", value: String(format: "%.0f ms", sync.rttMs))
+                    } footer: {
+                        Text("Photos go to the project that is open in Studio on your Mac.")
+                    }
+                }
+
                 // 1. Quick QR Code Pairing
                 Section {
                     Button {
@@ -66,7 +74,7 @@ struct ConnectionSheetView: View {
                             Button {
                                 hubURL = server.urlString
                                 applyFieldsToSync()
-                                sync.fetchSessions()
+                                sync.connectToHub(resolution: currentResolution)
                             } label: {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 2) {
@@ -96,7 +104,7 @@ struct ConnectionSheetView: View {
                     Text("Discovered Macs (Bonjour / mDNS)")
                 }
 
-                // 3. Manual LAN Server & Session Picker
+                // 3. Manual LAN Server
                 Section {
                     TextField("Hub URL (e.g. https://orbitscan-studio.local:8443)", text: $hubURL)
                         .keyboardType(.URL)
@@ -114,33 +122,8 @@ struct ConnectionSheetView: View {
                         .font(.system(.footnote, design: .monospaced))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-
-                    Button {
-                        applyFieldsToSync()
-                        sync.fetchSessions()
-                    } label: {
-                        HStack {
-                            Label("Load Active Studio Sessions", systemImage: "tray.full")
-                            Spacer()
-                            if sync.isAuthenticating {
-                                ProgressView()
-                            }
-                        }
-                    }
-
-                    if !sync.availableSessions.isEmpty {
-                        Picker("Active Session", selection: $sessionId) {
-                            ForEach(sync.availableSessions) { s in
-                                Text("\(s.name) (\(s.frameCount) frames)").tag(s.id)
-                            }
-                        }
-                    }
-
-                    TextField("Session ID", text: $sessionId)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
                 } header: {
-                    Text("Manual LAN & Session")
+                    Text("Manual Connection")
                 } footer: {
                     Text("Self-signed local LAN certificates require one-time SHA-256 fingerprint confirmation unless explicitly pinned.")
                 }
@@ -185,8 +168,7 @@ struct ConnectionSheetView: View {
                             Spacer()
                         }
                     }
-                    .disabled(hubURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                              sessionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(hubURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                     if sync.wantsConnection {
                         Button("Disconnect", role: .destructive) {
@@ -222,7 +204,6 @@ struct ConnectionSheetView: View {
 
     private func applyFieldsToSync() {
         sync.hubBaseURL = hubURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        sync.sessionId = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
         sync.pinnedCertSHA256 = certPinSHA256.trimmingCharacters(in: .whitespacesAndNewlines)
         sync.apiToken = apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
     }

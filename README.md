@@ -29,10 +29,11 @@ See [LICENSE](LICENSE) for the complete verbatim MPL-2.0 text.
 - **Photos Are Never Lost:** Every photo is saved on the iPhone first and deleted only after Studio confirms it. If Wi-Fi drops, the cable is unplugged, or Studio restarts, you can keep shooting; the app reconnects by itself and sends what is waiting, without duplicates.
 - **Live View (optional):** Switch it on in Studio or on the iPhone to see a small, low-resolution preview on your Mac while framing. Photos are still taken at full quality.
 - **CoreMotion Orientation Telemetry & Bubble Level:** Records live gravity vector, pitch, roll, yaw, and downward tilt elevation (`CMMotionManager`) alongside every frame upload for accurate photogrammetry alignment.
+- **Follows the open project:** photos go to whichever project is open in Studio. Open another one on the Mac and the phone moves along; photos already taken stay with the project they were taken for.
 - **3× Macro Focus Bracketing:** Steps optical focus across near / mid / far planes and uploads directly to Studio's `/api/sessions/{id}/upload-focus-bracket` focus-stacking pipeline.
 - **3-Way Studio Pairing:**
   1. **QR Code Scanner** (`AVCaptureMetadataOutput` reading Studio's Connect QR or permanent Bench QR sticker, enforcing `https://` local-LAN hosts with explicit user confirmation before switching hosts or pins)
-  2. **Manual LAN URL + Session Picker** (works immediately with `.local` mDNS hostnames or LAN IPs; supports `POST /api/auth/session` when `ORBITSCAN_API_TOKEN` is enabled)
+  2. **Manual LAN URL** (works immediately with `.local` mDNS hostnames or LAN IPs; supports `POST /api/auth/session` when `ORBITSCAN_API_TOKEN` is enabled)
   3. **Bonjour / mDNS Browser** (`NWBrowser` for `_orbitscan._tcp` and `_https._tcp` — ready for Bonjour-advertising Studio servers on local Wi-Fi)
 - **Safe Local-Network TLS Trust (TOFU + SHA-256 Pinning):** Enforces `https://` / `wss://` (no cleartext token transmission), never blindly trusts arbitrary HTTPS hosts, verifies local LAN IPs via strict binary IPv4/IPv6 parsing, supports explicit SHA-256 leaf certificate pinning, recognises an approved Studio by its public key across Wi-Fi and USB-C addresses, and flags fingerprint changes on previously trusted LAN hosts.
 - **Works with Every OrbitScan Rig Mode:** Synchronized WebSocket clock-offset shutter (`fire_shutter`) and remote torch control (`set_torch`) work identically with **Manual Lazy Susan**, **AutoRig Compact**, and **AutoRig XL**.
@@ -93,10 +94,10 @@ orbitscan-ios/
 ├── Sources/
 │   ├── OrbitScanCompanionApp.swift       # Main SwiftUI viewfinder, HUD, shutter & AutoRig sync dock
 │   ├── PrecisionCameraController.swift   # 48MP HEIF/ProRAW, manual AE/AF/WB, LiDAR depth, CoreMotion
-│   ├── OrbitSyncManager.swift            # Auth, session discovery, uploads, WSS shutter, TOFU/SHA-256 TLS
+│   ├── OrbitSyncManager.swift            # Auth, open-project following, uploads, WSS shutter, TOFU/SHA-256 TLS
 │   ├── StudioDiscoveryManager.swift      # Bonjour / mDNS auto-discovery via NWBrowser
 │   ├── QRScannerView.swift               # Native AVFoundation QR pairing scanner
-│   ├── ConnectionSheetView.swift         # Bonjour + QR + manual LAN pairing & session picker sheet
+│   ├── ConnectionSheetView.swift         # Bonjour + QR + manual LAN pairing sheet
 │   ├── ManualCameraControlsSheet.swift   # Manual ISO, shutter, focus, white balance, ProRAW & LiDAR controls
 │   └── CameraOverlayComponents.swift     # Live bubble level, HUD badges & TLS verification sheet
 ├── Info.plist                            # Camera, Local Network, Motion & Bonjour usage declarations

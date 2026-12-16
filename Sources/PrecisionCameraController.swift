@@ -236,6 +236,10 @@ final class PrecisionCameraController: NSObject, ObservableObject {
             if self.session.canAddOutput(self.photoOutput) {
                 self.session.addOutput(self.photoOutput)
 
+                // Must be raised before any capture requests `.quality`: the default ceiling is `.balanced`,
+                // and AVFoundation throws (crashing the app) when a request exceeds it.
+                self.photoOutput.maxPhotoQualityPrioritization = .quality
+
                 if let maxDim = cam.activeFormat.supportedMaxPhotoDimensions.max(by: {
                     Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height)
                 }) {
@@ -530,6 +534,20 @@ final class PrecisionCameraController: NSObject, ObservableObject {
 
         sessionQueue.async { [weak self] in
             guard let self = self else { return }
+            // One capture at a time: a second press must not replace the first photo's completion handler.
+            guard self.pendingCompletion == nil else {
+                DispatchQueue.main.async { self.lastStatus = "Still saving the last photo…" }
+                completion(nil)
+                return
+            }
+            // capturePhoto(with:delegate:) throws when the camera is paused or interrupted.
+            guard self.session.isRunning,
+                  let connection = self.photoOutput.connection(with: .video),
+                  connection.isEnabled, connection.isActive else {
+                DispatchQueue.main.async { self.lastStatus = "Camera not ready. Try again." }
+                completion(nil)
+                return
+            }
             self.pendingCompletion = completion
             self.pendingProcessedImageData = nil
             self.pendingRawImageData = nil
@@ -556,7 +574,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
             }
 
             settings.maxPhotoDimensions = self.photoOutput.maxPhotoDimensions
-            settings.photoQualityPrioritization = .quality
+            settings.photoQualityPrioritization = self.photoOutput.maxPhotoQualityPrioritization
             if self.depthCaptureEnabled && self.photoOutput.isDepthDataDeliveryEnabled {
                 settings.isDepthDataDeliveryEnabled = true
                 settings.embedsDepthDataInPhoto = true

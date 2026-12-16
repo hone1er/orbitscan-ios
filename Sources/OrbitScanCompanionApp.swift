@@ -31,9 +31,15 @@ struct OrbitScanCompanionApp: App {
     }
 }
 
+/// Created once, so the upload queue on disk has exactly one owner.
+private enum AppServices {
+    static let sync = OrbitSyncManager()
+}
+
 struct ContentView: View {
     @StateObject private var camera = PrecisionCameraController()
-    @StateObject private var sync = OrbitSyncManager()
+    @StateObject private var sync: OrbitSyncManager
+    @ObservedObject private var uploads: UploadQueue
     @StateObject private var discovery = StudioDiscoveryManager()
 
     @AppStorage("orbitscan.hubURL") private var hubURL = "https://orbitscan-studio.local:8443"
@@ -48,13 +54,22 @@ struct ContentView: View {
     @State private var showManualControls = false
     @State private var pendingQRPairing: PairingPayload?
     @State private var shutterFlash = false
+    @State private var showUploads = false
+    @Environment(\.scenePhase) private var scenePhase
+
+    init() {
+        let manager = AppServices.sync
+        _sync = StateObject(wrappedValue: manager)
+        uploads = manager.uploads
+    }
 
     private var allLocked: Bool {
         camera.exposureLocked && camera.focusLocked && camera.whiteBalanceLocked
     }
 
-    private var displayedFrameCount: Int {
-        max(sync.shotsUploaded, sync.sessionFrameCount)
+    /// Photos can be taken while Studio is away: they are saved here and sent later.
+    private var canCapture: Bool {
+        !sessionId.isEmpty && !camera.isCapturingBracket
     }
 
     var body: some View {
@@ -114,17 +129,27 @@ struct ContentView: View {
 
                         // Capture counter pill
                         VStack(alignment: .trailing, spacing: 2) {
-                            Text("\(displayedFrameCount)")
+                            Text("\(sync.sessionFrameCount)")
                                 .font(.title3.bold().monospacedDigit())
                                 .foregroundColor(.white)
-                            Text("SHOTS")
+                            Text("ON MAC")
                                 .font(.system(size: 9, weight: .bold))
                                 .foregroundColor(.cyan)
+                            if !uploads.items.isEmpty {
+                                Text("\(uploads.items.count) waiting")
+                                    .font(.caption2.bold().monospacedDigit())
+                                    .foregroundColor(uploads.blockedItems.isEmpty ? .orange : .red)
+                            }
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
                         .background(.ultraThinMaterial)
                         .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .contentShape(Rectangle())
+                        .onTapGesture { showUploads = true }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityHint("Shows photos waiting to be sent")
                     }
 
                     Spacer()
@@ -136,6 +161,19 @@ struct ContentView: View {
                         Spacer()
 
                         HStack(spacing: 8) {
+                            if sync.isConnected && sync.studioSupportsLiveView {
+                                Button {
+                                    sync.setLiveView(enabled: !sync.liveViewEnabled)
+                                } label: {
+                                    Image(systemName: sync.liveViewEnabled ? "video.fill" : "video.slash.fill")
+                                        .font(.subheadline.bold())
+                                        .foregroundColor(sync.liveViewEnabled ? .red : .white)
+                                        .padding(9)
+                                        .background(.ultraThinMaterial)
+                                        .clipShape(Circle())
+                                }
+                                .accessibilityLabel(sync.liveViewEnabled ? "Stop live view on Mac" : "Start live view on Mac")
+                            }
                             if camera.torchAvailable {
                                 Button {
                                     camera.setTorch(enabled: !camera.torchEnabled)
@@ -249,6 +287,31 @@ struct ContentView: View {
                 onReject: { sync.rejectPendingCertificate() }
             )
         }
+        .sheet(isPresented: $showUploads) {
+            PendingUploadsSheet(sync: sync, uploads: uploads)
+        }
+        .alert(
+            "Photo problem",
+            isPresented: Binding(get: { sync.captureProblem != nil }, set: { if !$0 { sync.captureProblem = nil } })
+        ) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(sync.captureProblem ?? "")
+        }
+        .onChange(of: sync.liveViewEnabled) { _, enabled in camera.setLiveView(enabled: enabled) }
+        .onChange(of: uploads.isSending) { _, sending in camera.setLiveViewSlowed(sending) }
+        .onChange(of: camera.lastResolution) { _, resolution in sync.sendStatus(resolution: resolution) }
+        .onChange(of: sync.wantsConnection, initial: true) { _, scanning in
+            // The screen locking would stop the camera in the middle of a scan.
+            UIApplication.shared.isIdleTimerDisabled = scanning
+        }
+        .onChange(of: scenePhase) { _, phase in
+            switch phase {
+            case .active: sync.appBecameActive()
+            case .background: sync.appEnteredBackground()
+            default: break
+            }
+        }
         .onAppear {
             camera.configure(mode: camera.sensorMode)
             sync.hubBaseURL = hubURL
@@ -260,6 +323,10 @@ struct ContentView: View {
             sync.onRemoteTorchChange = { enabled in
                 camera.setTorch(enabled: enabled)
             }
+            camera.onLiveFrame = { jpeg in
+                DispatchQueue.main.async { sync.sendLiveFrame(jpeg) }
+            }
+            sync.connectOnLaunch(resolution: camera.lastResolution)
         }
     }
 
@@ -276,7 +343,7 @@ struct ContentView: View {
                         .frame(width: 8, height: 8)
                     Text(sync.isConnected
                          ? String(format: "Studio · %.0fms", sync.rttMs)
-                         : "Connect Studio")
+                         : (sync.wantsConnection ? "Reconnecting…" : "Connect Studio"))
                         .font(.caption.bold().monospacedDigit())
                         .foregroundColor(.white)
                     Image(systemName: "chevron.down")
@@ -348,10 +415,10 @@ struct ContentView: View {
             } label: {
                 ZStack {
                     Circle()
-                        .stroke(sync.isConnected ? Color.cyan : Color.gray, lineWidth: 4)
+                        .stroke(sync.isConnected ? Color.cyan : (canCapture ? Color.orange : Color.gray), lineWidth: 4)
                         .frame(width: 74, height: 74)
                     Circle()
-                        .fill(sync.isConnected ? Color.white : Color.gray.opacity(0.5))
+                        .fill(canCapture ? Color.white : Color.gray.opacity(0.5))
                         .frame(width: 60, height: 60)
                     if camera.isCapturingBracket {
                         ProgressView()
@@ -359,7 +426,7 @@ struct ContentView: View {
                     }
                 }
             }
-            .disabled(!sync.isConnected || camera.isCapturingBracket)
+            .disabled(!canCapture)
             .accessibilityLabel(focusStackEnabled ? "Capture 3× Focus Stack" : "Capture 48MP Photo")
 
             Spacer()
@@ -414,13 +481,35 @@ struct ContentView: View {
 
         if focusStackEnabled {
             camera.captureFocusBracket { imgs in
-                sync.uploadFocusBracket(images: imgs, shotId: shotId)
+                if imgs.count >= 2 {
+                    sync.uploadFocusBracket(images: imgs, shotId: shotId)
+                } else if let only = imgs.first {
+                    // Nothing to stack (fixed-focus camera, or the other shots failed): keep it as a normal photo.
+                    let payload = CapturedPhotoPayload(
+                        imageData: only, fileExtension: "heic", mimeType: "image/heic",
+                        depthBin: nil, depthMeta: nil, motionMeta: nil, cameraMeta: nil
+                    )
+                    sync.uploadCapture(payload: payload, shotId: shotId, skewMs: skewMs)
+                } else {
+                    photoNotTaken()
+                }
             }
         } else {
             camera.captureFullResolutionPhoto { payload in
-                guard let payload = payload else { return }
+                guard let payload = payload else {
+                    photoNotTaken()
+                    return
+                }
                 sync.uploadCapture(payload: payload, shotId: shotId, skewMs: skewMs)
             }
+        }
+    }
+
+    /// The screen already flashed, so say clearly that there is no photo.
+    private func photoNotTaken() {
+        DispatchQueue.main.async {
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
+            sync.statusMessage = "Photo not taken. \(camera.lastStatus)"
         }
     }
 

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 import AVFoundation
+import CoreImage
 import CoreMotion
 import CoreVideo
 import Foundation
+import ImageIO
 import UIKit
 
 enum CaptureSensorMode: String, CaseIterable, Identifiable {
@@ -101,7 +103,9 @@ final class PrecisionCameraController: NSObject, ObservableObject {
     @Published var proRAWSupported = false
     @Published var useAppleProRAW = false
     @Published var lidarAvailable = false
-    @Published var depthCaptureEnabled = true
+    @Published var depthCaptureEnabled = true {
+        didSet { updateResolution() }
+    }
     @Published var liveCenterDepthMeters: Float?
     @Published var isCapturingBracket = false
     @Published var torchEnabled = false
@@ -132,7 +136,19 @@ final class PrecisionCameraController: NSObject, ObservableObject {
     private let depthDataOutput = AVCaptureDepthDataOutput()
     private let motionManager = CMMotionManager()
 
+    /// Receives small JPEG pictures for Studio's live view. Photos never go through this path.
+    var onLiveFrame: ((Data) -> Void)?
+    private let videoOutput = AVCaptureVideoDataOutput()
+    private let liveQueue = DispatchQueue(label: "org.orbitscan.ios.camera.live", qos: .utility)
+    private let liveContext = CIContext(options: [.cacheIntermediates: false])
+    private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+    private var liveWanted = false        // sessionQueue
+    private var liveInterval = 0.125      // liveQueue
+    private var lastLiveFrameTime = 0.0   // liveQueue
+    private var liveRotation = 90         // liveQueue
+
     private var activeDevice: AVCaptureDevice?
+    private var fullPhotoDimensions: CMVideoDimensions?
     private var lastDepthSampleTime: CFTimeInterval = 0
     private var telemetryTimer: Timer?
 
@@ -230,6 +246,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
             }
 
             var resolvedDimText = "--"
+            var resolvedDimensions: CMVideoDimensions?
             var proRAWReady = false
             var photoDepthSupported = false
 
@@ -245,6 +262,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
                 }) {
                     self.photoOutput.maxPhotoDimensions = maxDim
                     resolvedDimText = "\(maxDim.width)×\(maxDim.height)"
+                    resolvedDimensions = maxDim
                 }
 
                 if self.photoOutput.isDepthDataDeliverySupported {
@@ -256,6 +274,16 @@ final class PrecisionCameraController: NSObject, ObservableObject {
                     self.photoOutput.isAppleProRAWEnabled = true
                     proRAWReady = true
                 }
+            }
+
+            // Low-resolution pictures for Studio's live view. Idle until Studio asks for them.
+            if self.session.canAddOutput(self.videoOutput) {
+                self.session.addOutput(self.videoOutput)
+                self.videoOutput.alwaysDiscardsLateVideoFrames = true
+                self.videoOutput.automaticallyConfiguresOutputBufferDimensions = false
+                self.videoOutput.deliversPreviewSizedOutputBuffers = true
+                self.videoOutput.setSampleBufferDelegate(self, queue: self.liveQueue)
+                self.videoOutput.connection(with: .video)?.isEnabled = self.liveWanted
             }
 
             // Optional live LiDAR / TrueDepth depth stream (gracefully skipped on non-Pro iPhones)
@@ -288,6 +316,8 @@ final class PrecisionCameraController: NSObject, ObservableObject {
                     self.useAppleProRAW = false
                 }
                 self.lidarAvailable = hasDepthHardware && photoDepthSupported
+                self.fullPhotoDimensions = resolvedDimensions
+                self.updateResolution()
                 if !self.lidarAvailable {
                     self.liveCenterDepthMeters = nil
                 }
@@ -301,13 +331,35 @@ final class PrecisionCameraController: NSObject, ObservableObject {
                 self.focusLocked = false
                 self.whiteBalanceLocked = false
                 self.isRunning = self.session.isRunning
-                self.lastStatus = self.lidarAvailable
-                    ? "Ready (\(resolvedDimText) + LiDAR)"
-                    : "Ready (\(resolvedDimText))"
+                self.lastStatus = self.lidarAvailable && self.depthCaptureEnabled
+                    ? "Ready (\(self.lastResolution) + LiDAR)"
+                    : "Ready (\(self.lastResolution))"
+                self.rotationCoordinator = AVCaptureDevice.RotationCoordinator(device: cam, previewLayer: nil)
                 self.syncLiveCameraReadouts()
                 self.startTelemetryTimer()
             }
         }
+    }
+
+    /// Start or stop live view pictures without touching focus, exposure, or photo settings.
+    func setLiveView(enabled: Bool) {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.liveWanted = enabled
+            self.videoOutput.connection(with: .video)?.isEnabled = enabled
+        }
+    }
+
+    /// Photos come first: send fewer live pictures while photos are uploading.
+    func setLiveViewSlowed(_ slowed: Bool) {
+        liveQueue.async { [weak self] in self?.liveInterval = slowed ? 0.4 : 0.125 }
+    }
+
+    /// Show the photo size the user will really get: iOS limits photos to 12 MP while a depth map is attached.
+    private func updateResolution() {
+        guard let full = fullPhotoDimensions else { return }
+        let limited = lidarAvailable && depthCaptureEnabled && full.width > 4032
+        lastResolution = limited ? "4032×3024" : "\(full.width)×\(full.height)"
     }
 
     /// Temporarily pause the main preview session (e.g. while the QR scanner sheet uses the camera).
@@ -341,6 +393,9 @@ final class PrecisionCameraController: NSObject, ObservableObject {
 
     private func syncLiveCameraReadouts() {
         guard let dev = activeDevice else { return }
+        if let angle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture {
+            liveQueue.async { self.liveRotation = Int(angle.rounded()) }
+        }
         if !exposureLocked {
             currentISO = max(minISO, min(maxISO, dev.iso))
             let dur = CMTimeGetSeconds(dev.exposureDuration)
@@ -803,5 +858,34 @@ extension PrecisionCameraController: AVCaptureDepthDataOutputDelegate {
                 self.liveCenterDepthMeters = centerDepth
             }
         }
+    }
+}
+
+extension PrecisionCameraController: AVCaptureVideoDataOutputSampleBufferDelegate {
+    func captureOutput(
+        _ output: AVCaptureOutput,
+        didOutput sampleBuffer: CMSampleBuffer,
+        from connection: AVCaptureConnection
+    ) {
+        let now = CACurrentMediaTime()
+        guard now - lastLiveFrameTime >= liveInterval,
+              let onLiveFrame,
+              let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        lastLiveFrameTime = now
+
+        let orientation: CGImagePropertyOrientation
+        switch liveRotation {
+        case 90: orientation = .right
+        case 180: orientation = .down
+        case 270: orientation = .left
+        default: orientation = .up
+        }
+        let full = CIImage(cvPixelBuffer: pixels).oriented(orientation)
+        let scale = min(1, 800 / max(full.extent.width, full.extent.height))
+        let small = full.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let quality = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let jpeg = liveContext.jpegRepresentation(of: small, colorSpace: space, options: [quality: 0.5]) else { return }
+        onLiveFrame(jpeg)
     }
 }

@@ -63,6 +63,11 @@ jobs:
           print(f"Verified {len(swift_files)} Swift files + LICENSE + OSS hygiene OK")
           PY
 
+      - name: Upload queue checks (dropped connections, restarts, refused photos)
+        run: |
+          swiftc Sources/UploadQueue.swift Tests/UploadQueueCheck/main.swift -o "$RUNNER_TEMP/upload-queue-check"
+          "$RUNNER_TEMP/upload-queue-check"
+
       - name: Validate Info.plist
         run: plutil -lint Info.plist
 

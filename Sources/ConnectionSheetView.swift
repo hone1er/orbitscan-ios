@@ -188,7 +188,7 @@ struct ConnectionSheetView: View {
                     .disabled(hubURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
                               sessionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
-                    if sync.isConnected {
+                    if sync.wantsConnection {
                         Button("Disconnect", role: .destructive) {
                             sync.disconnect()
                         }

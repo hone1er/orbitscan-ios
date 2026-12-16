@@ -113,6 +113,8 @@ final class PrecisionCameraController: NSObject, ObservableObject {
     private static let depthStorageKey = "org.orbitscan.ios.depthCapture.v1"
     @Published var liveCenterDepthMeters: Float?
     @Published var isCapturingBracket = false
+    /// True from the shutter press until the photo is in hand. The camera takes one photo at a time.
+    @Published var isTakingPhoto = false
     @Published var torchEnabled = false
     @Published var torchAvailable = false
     @Published var lastResolution = "--"
@@ -159,6 +161,8 @@ final class PrecisionCameraController: NSObject, ObservableObject {
 
     // In-flight single-capture aggregation (handles ProRAW + processed HEVC dual callbacks cleanly)
     private var pendingCompletion: ((CapturedPhotoPayload?) -> Void)?
+    private var pendingPhotoID: Int64?
+    private static let photoTimeout: TimeInterval = 15
     private var pendingProcessedImageData: Data?
     private var pendingRawImageData: Data?
     private var pendingDepthBin: Data?
@@ -580,7 +584,11 @@ final class PrecisionCameraController: NSObject, ObservableObject {
     }
 
     /// Capture a single full-resolution 48MP HEIF (or ProRAW pipeline HEIF) photo with optional LiDAR depth + motion telemetry.
-    func captureFullResolutionPhoto(completion: @escaping (CapturedPhotoPayload?) -> Void) {
+    /// `started` runs on the main queue only when the camera really takes the photo, never for a refused press.
+    func captureFullResolutionPhoto(
+        started: (() -> Void)? = nil,
+        completion: @escaping (CapturedPhotoPayload?) -> Void
+    ) {
         let motionSnapshot = motion
         let cameraSnapshot = CameraCaptureMetadata(
             iso: currentISO,
@@ -604,9 +612,16 @@ final class PrecisionCameraController: NSObject, ObservableObject {
             guard self.session.isRunning,
                   let connection = self.photoOutput.connection(with: .video),
                   connection.isEnabled, connection.isActive else {
-                DispatchQueue.main.async { self.lastStatus = "Camera not ready. Try again." }
+                DispatchQueue.main.async {
+                    self.lastStatus = "Camera not ready. Try again."
+                    self.isTakingPhoto = false
+                }
                 completion(nil)
                 return
+            }
+            DispatchQueue.main.async {
+                self.isTakingPhoto = true
+                started?()
             }
             self.pendingCompletion = completion
             self.pendingProcessedImageData = nil
@@ -640,17 +655,25 @@ final class PrecisionCameraController: NSObject, ObservableObject {
                 settings.embedsDepthDataInPhoto = true
             }
 
+            let photoID = settings.uniqueID
+            self.pendingPhotoID = photoID
             self.photoOutput.capturePhoto(with: settings, delegate: self)
+
+            // If iOS never reports back (for example after an interruption), free the shutter again.
+            self.sessionQueue.asyncAfter(deadline: .now() + Self.photoTimeout) { [weak self] in
+                self?.finishCapture(photoID, problem: "The camera did not answer. Try again.")
+            }
         }
     }
 
     /// Capture a multi-plane 48MP macro focus bracket (near / mid / far) for zero-blur focus stacking.
     func captureFocusBracket(
         lensPositions: [Float] = [0.28, 0.48, 0.68],
+        started: (() -> Void)? = nil,
         completion: @escaping ([Data]) -> Void
     ) {
         guard let dev = activeDevice, dev.isLockingFocusWithCustomLensPositionSupported else {
-            captureFullResolutionPhoto { payload in
+            captureFullResolutionPhoto(started: started) { payload in
                 completion(payload.map { [$0.imageData] } ?? [])
             }
             return
@@ -674,6 +697,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
                 dev.unlockForConfiguration()
                 DispatchQueue.main.async {
                     self.isCapturingBracket = false
+                    self.isTakingPhoto = false
                     self.lastStatus = "Bracket Ready (\(captured.count) planes)"
                 }
                 completion(captured)
@@ -686,7 +710,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
                 dev.setFocusModeLocked(lensPosition: targetPos) { _ in
                     // 120 ms optical voice-coil settle before firing 48MP shutter
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                        self.captureFullResolutionPhoto { payload in
+                        self.captureFullResolutionPhoto(started: idx == 0 ? started : nil) { payload in
                             if let data = payload?.imageData {
                                 captured.append(data)
                             }
@@ -759,6 +783,7 @@ extension PrecisionCameraController: AVCapturePhotoCaptureDelegate {
     }
 
     private func processed(_ photo: AVCapturePhoto, error: Error?) {
+        guard photo.resolvedSettings.uniqueID == pendingPhotoID else { return } // it already timed out
         if let error = error {
             DispatchQueue.main.async {
                 self.lastStatus = "Capture failed: \(error.localizedDescription)"
@@ -785,12 +810,16 @@ extension PrecisionCameraController: AVCapturePhotoCaptureDelegate {
         didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings,
         error: Error?
     ) {
-        sessionQueue.async { self.finishCapture(error: error) }
+        let problem = error.map { "Capture failed: \($0.localizedDescription)" }
+        sessionQueue.async { self.finishCapture(resolvedSettings.uniqueID, problem: problem) }
     }
 
-    private func finishCapture(error: Error?) {
+    private func finishCapture(_ photoID: Int64, problem: String?) {
+        guard photoID == pendingPhotoID else { return } // finished or timed out before
         let callback = pendingCompletion
         pendingCompletion = nil
+        pendingPhotoID = nil
+        DispatchQueue.main.async { self.isTakingPhoto = false }
 
         let processed = pendingProcessedImageData
         let raw = pendingRawImageData
@@ -806,10 +835,8 @@ extension PrecisionCameraController: AVCapturePhotoCaptureDelegate {
         pendingMotionSnapshot = nil
         pendingCameraSnapshot = nil
 
-        if let error = error {
-            DispatchQueue.main.async {
-                self.lastStatus = "Capture failed: \(error.localizedDescription)"
-            }
+        if let problem {
+            DispatchQueue.main.async { self.lastStatus = problem }
             callback?(nil)
             return
         }

@@ -6,14 +6,6 @@ import Network
 import Security
 import UIKit
 
-/// Summary of an active scan session returned by OrbitScan Studio's `GET /api/sessions`.
-struct StudioSessionSummary: Identifiable, Equatable {
-    let id: String
-    let name: String
-    let frameCount: Int
-    let matPreset: String
-}
-
 /// Self-signed local LAN TLS certificate awaiting explicit user confirmation (TOFU).
 struct PendingCertificateTrust: Identifiable, Equatable {
     let id = UUID()
@@ -156,18 +148,18 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     @Published private(set) var studioScanName: String?
     /// Something the user must know about a photo that was not taken or not saved.
     @Published var captureProblem: String?
-    @Published var isAuthenticating = false
     @Published var authRequired = false
     @Published var rttMs: Double = 0
     @Published var clockOffsetMs: Double = 0
     @Published var sessionFrameCount = 0
     @Published var statusMessage = "Disconnected"
-    @Published var availableSessions: [StudioSessionSummary] = []
     @Published var pendingCertTrust: PendingCertificateTrust?
     @Published private(set) var trustedLocalCerts: [String: String] = [:]
 
     var hubBaseURL: String = "https://orbitscan-studio.local:8443"
+    /// The project open in Studio. Studio decides which one; this remembers the last for photos taken while away.
     var sessionId: String = ""
+    var onProjectChange: ((String) -> Void)?
     /// Optional ORBITSCAN_API_TOKEN kept strictly in memory, exchanged via `/api/auth/session` and sent via `X-OrbitScan-Token`.
     var apiToken: String = ""
 
@@ -397,121 +389,12 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         return trustedLocalCerts[host.lowercased()]
     }
 
-    // MARK: - Auth Session & Session Discovery
-
-    /// Probe `/api/config/public`, authenticate via `/api/auth/session` when a token is provided,
-    /// and fetch active sessions from `/api/sessions`.
-    func fetchSessions(completion: (([StudioSessionSummary]) -> Void)? = nil) {
-        guard let base = validatedHTTPSBaseURL() else {
-            DispatchQueue.main.async {
-                self.statusMessage = "HTTPS Studio URL required (https://…)"
-            }
-            completion?([])
-            return
-        }
-
-        allowTrustPrompt(for: base)
-        retryActionAfterTrust = { [weak self] in
-            self?.fetchSessions(completion: completion)
-        }
-
-        authenticateIfNeeded(base: base) { [weak self] authOk, authErr in
-            guard let self = self else { return }
-            guard authOk else {
-                DispatchQueue.main.async {
-                    if self.pendingCertTrust == nil {
-                        self.statusMessage = authErr ?? "Authentication failed"
-                    }
-                }
-                completion?([])
-                return
-            }
-
-            guard let url = URL(string: "\(base)/api/sessions") else {
-                completion?([])
-                return
-            }
-            var req = URLRequest(url: url)
-            self.applyAuthHeader(&req)
-
-            self.urlSession.dataTask(with: req) { data, resp, err in
-                if let err = err {
-                    DispatchQueue.main.async {
-                        if self.pendingCertTrust == nil {
-                            self.statusMessage = "Session fetch error: \(err.localizedDescription)"
-                        }
-                    }
-                    completion?([])
-                    return
-                }
-                guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
-                      let data = data,
-                      let rawList = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-                    DispatchQueue.main.async {
-                        if let http = resp as? HTTPURLResponse, http.statusCode == 401 {
-                            self.authRequired = true
-                            self.statusMessage = "API Token required (401)"
-                        } else {
-                            self.statusMessage = "Could not load Studio sessions"
-                        }
-                    }
-                    completion?([])
-                    return
-                }
-
-                let parsed: [StudioSessionSummary] = rawList.compactMap { item in
-                    guard let id = item["id"] as? String else { return nil }
-                    let name = (item["name"] as? String) ?? id
-                    let frameCount = (item["frame_count"] as? Int)
-                        ?? ((item["frames"] as? [Any])?.count ?? 0)
-                    let matPreset = (item["mat_preset"] as? String) ?? "standard"
-                    return StudioSessionSummary(
-                        id: id,
-                        name: name,
-                        frameCount: frameCount,
-                        matPreset: matPreset
-                    )
-                }
-
-                DispatchQueue.main.async {
-                    self.availableSessions = parsed
-                    if self.sessionId.isEmpty, let first = parsed.first {
-                        self.sessionId = first.id
-                    }
-                    self.statusMessage = parsed.isEmpty
-                        ? "Connected · Create a scan session in Studio"
-                        : "Found \(parsed.count) Studio session(s)"
-                    completion?(parsed)
-                }
-            }.resume()
-        }
-    }
+    // MARK: - Auth
 
     private enum AuthResult {
         case ok
         case denied(String)
         case unreachable(String)
-    }
-
-    private func authenticateIfNeeded(base: String, completion: @escaping (Bool, String?) -> Void) {
-        DispatchQueue.main.async { self.isAuthenticating = true }
-        let finish: (Bool, String?) -> Void = { ok, message in
-            DispatchQueue.main.async { self.isAuthenticating = false }
-            completion(ok, message)
-        }
-        probe(base: base) { [weak self] needsAuth, error in
-            guard let self else { return }
-            guard let needsAuth else {
-                finish(false, "Studio unreachable: \(error ?? "no answer")")
-                return
-            }
-            self.authenticate(base: base, needsAuth: needsAuth) { result in
-                switch result {
-                case .ok: finish(true, nil)
-                case .denied(let message), .unreachable(let message): finish(false, message)
-                }
-            }
-        }
     }
 
     /// Check that Studio answers at this address. Passes nil if it does not, else whether it needs a token.
@@ -579,10 +462,6 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         }
         guard let base = validatedHTTPSBaseURL() else {
             statusMessage = "HTTPS Studio URL required (https://…)"
-            return
-        }
-        guard Self.encodedSessionPathSegment(sessionId) != nil else {
-            statusMessage = "Select or enter a valid Session ID"
             return
         }
         if !knownAddresses.contains(base) {
@@ -716,7 +595,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             DispatchQueue.main.async {
                 guard let self, self.connectionAttempt == attempt else { return }
                 switch result {
-                case .ok: self.checkScanThenOpenSocket(base: base, attempt: attempt)
+                case .ok: self.joinOpenProject(base: base, attempt: attempt)
                 case .denied(let message): self.stopConnecting(message)
                 case .unreachable: self.connectionLost()
                 }
@@ -724,10 +603,54 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         }
     }
 
+    /// Ask Studio which project is open and join it. Photos already taken keep the project they were taken for.
+    private func joinOpenProject(base: String, attempt: Int) {
+        guard let url = URL(string: "\(base)/api/projects/current") else { return }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 8
+        applyAuthHeader(&request)
+        urlSession.dataTask(with: request) { [weak self] data, response, _ in
+            let reply = data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+            DispatchQueue.main.async {
+                guard let self, self.connectionAttempt == attempt else { return }
+                switch (response as? HTTPURLResponse)?.statusCode {
+                case 200:
+                    if let id = reply?["id"] as? String { self.setProject(id) }
+                    self.checkScanThenOpenSocket(base: base, attempt: attempt)
+                case 404: // Studio from before projects: stay with the scan from the QR code
+                    self.checkScanThenOpenSocket(base: base, attempt: attempt)
+                default: self.connectionLost()
+                }
+            }
+        }.resume()
+    }
+
+    private func setProject(_ id: String) {
+        guard id != sessionId, Self.encodedSessionPathSegment(id) != nil else { return }
+        sessionId = id
+        sessionFrameCount = 0
+        onProjectChange?(id)
+    }
+
+    /// Another project was opened on the Mac while connected.
+    private func projectOpened(_ id: String, name: String?) {
+        guard id != sessionId else {
+            studioScanName = name
+            return
+        }
+        setProject(id)
+        guard wantsConnection, sessionId == id else { return }
+        failedAttempts = 0
+        startAttempt()
+    }
+
     /// Make sure the scan still exists, so a deleted one is explained instead of retried forever.
     private func checkScanThenOpenSocket(base: String, attempt: Int) {
         guard let session = Self.encodedSessionPathSegment(sessionId),
-              let url = URL(string: "\(base)/api/sessions/\(session)") else { return }
+              let url = URL(string: "\(base)/api/sessions/\(session)") else {
+            stopConnecting("Open a project in Studio on your Mac, then connect again.")
+            return
+        }
         var request = URLRequest(url: url)
         request.timeoutInterval = 8
         applyAuthHeader(&request)
@@ -1021,6 +944,8 @@ final class OrbitSyncManager: NSObject, ObservableObject {
                 self.studioScanName = msg["session_name"] as? String
                 self.sessionFrameCount = msg["frame_count"] as? Int ?? 0
             }
+        } else if type == "project_opened", let id = msg["session_id"] as? String {
+            DispatchQueue.main.async { self.projectOpened(id, name: msg["session_name"] as? String) }
         } else if type == "set_live_view", let enabled = msg["enabled"] as? Bool {
             DispatchQueue.main.async {
                 self.liveViewEnabled = enabled && self.isConnected

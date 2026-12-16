@@ -229,7 +229,6 @@ struct ContentView: View {
                 sync: sync,
                 discovery: discovery,
                 hubURL: $hubURL,
-                sessionId: $sessionId,
                 certPinSHA256: $certPinSHA256,
                 apiToken: $apiToken,
                 currentResolution: camera.lastResolution,
@@ -316,6 +315,7 @@ struct ContentView: View {
             camera.configure(mode: camera.sensorMode)
             sync.hubBaseURL = hubURL
             sync.sessionId = sessionId
+            sync.onProjectChange = { sessionId = $0 }
             sync.pinnedCertSHA256 = certPinSHA256
             sync.onScheduledShutter = { shotId, skewMs, target in
                 triggerShutterCapture(shotId: shotId, skewMs: skewMs, target: target)
@@ -342,9 +342,10 @@ struct ContentView: View {
                         .fill(sync.isConnected ? Color.green : Color.orange)
                         .frame(width: 8, height: 8)
                     Text(sync.isConnected
-                         ? String(format: "Studio · %.0fms", sync.rttMs)
+                         ? (sync.studioScanName ?? "Studio")
                          : (sync.wantsConnection ? "Reconnecting…" : "Connect Studio"))
-                        .font(.caption.bold().monospacedDigit())
+                        .font(.caption.bold())
+                        .lineLimit(1)
                         .foregroundColor(.white)
                     Image(systemName: "chevron.down")
                         .font(.system(size: 10, weight: .bold))
@@ -547,16 +548,8 @@ struct ContentView: View {
         if let scannedSession = parsed.sessionId, !scannedSession.isEmpty {
             sessionId = scannedSession
             sync.sessionId = scannedSession
-            sync.connectToHub(resolution: camera.lastResolution)
-        } else {
-            // Bench QR (no session parameter): fetch active sessions and open Connection Sheet
-            sync.fetchSessions { sessions in
-                if let first = sessions.first {
-                    sessionId = first.id
-                    sync.sessionId = first.id
-                }
-                showConnectionSheet = true
-            }
         }
+        // A bench QR code has no scan in it: Studio says which project is open.
+        sync.connectToHub(resolution: camera.lastResolution)
     }
 }

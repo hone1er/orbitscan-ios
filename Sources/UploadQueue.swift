@@ -31,6 +31,21 @@ struct PendingUpload: Codable, Identifiable, Equatable {
     var blockedReason: String?
 }
 
+/// The scan and Mac a capture belongs to, fixed at the moment the shutter is pressed.
+struct CaptureTarget: Equatable {
+    let sessionId: String
+    /// Identity (public key) of that Mac, or empty if it is not known yet.
+    let studioKey: String
+    let studioHost: String
+
+    /// True when a Studio with this identity and address is the Mac the capture was taken for.
+    /// The key decides whenever both are known: another Mac can later be given the same address.
+    static func isSameStudio(itemKey: String, itemHost: String, key: String, host: String) -> Bool {
+        if !itemKey.isEmpty && !key.isEmpty { return itemKey == key }
+        return !itemHost.isEmpty && itemHost == host
+    }
+}
+
 /// A file to store with a new capture.
 struct UploadAttachment {
     let field: String
@@ -46,29 +61,37 @@ final class UploadQueue: ObservableObject {
         case send(URLRequest)
         /// Not possible right now (for example, not connected). The capture stays queued.
         case hold(String?)
+        /// Studio is connected, but this capture was taken for another Mac. Only the user may redirect it.
+        case wrongStudio
     }
 
     @Published private(set) var items: [PendingUpload] = []
     @Published private(set) var isSending = false
     @Published private(set) var holdReason: String?
+    /// Captures taken for a different Mac than the connected one.
+    @Published private(set) var wrongStudioIds: Set<String> = []
 
     var waitingCount: Int { items.count }
     var blockedItems: [PendingUpload] { items.filter { $0.blockedReason != nil } }
 
     /// Builds the request (URL + auth) for a capture. Called on the queue's own thread.
     var destination: ((PendingUpload) -> Destination)?
+    /// Called on the main thread when Studio says this iPhone is not signed in.
+    var onSignInNeeded: (() -> Void)?
     /// Called on the main thread after Studio confirmed a capture.
     var onUploaded: ((PendingUpload) -> Void)?
 
     private struct Attempt {
         var failures = 0
         var serverErrors = 0
+        var signInErrors = 0
         var notBefore = Date.distantPast
     }
 
     private static let manifestName = "upload.json"
     private static let maxConcurrent = 2
     private static let maxServerErrors = 8
+    private static let maxSignInErrors = 3
 
     private let directory: URL
     private let urlSession: URLSession
@@ -99,9 +122,7 @@ final class UploadQueue: ObservableObject {
     func add(
         kind: PendingUpload.Kind,
         shotId: String,
-        sessionId: String,
-        studioKey: String,
-        studioHost: String,
+        target: CaptureTarget,
         fields: [String: String],
         attachments: [UploadAttachment],
         completion: @escaping (Error?) -> Void
@@ -119,9 +140,9 @@ final class UploadQueue: ObservableObject {
                 id: UUID().uuidString.lowercased(),
                 kind: kind,
                 shotId: shotId,
-                sessionId: sessionId,
-                studioKey: studioKey,
-                studioHost: studioHost,
+                sessionId: target.sessionId,
+                studioKey: target.studioKey,
+                studioHost: target.studioHost,
                 fields: fields,
                 files: files,
                 createdAt: Date(),
@@ -157,16 +178,16 @@ final class UploadQueue: ObservableObject {
         }
     }
 
-    /// Retry captures Studio refused, optionally moving them to another scan.
-    func retryBlocked(sessionId: String? = nil, studioKey: String = "", studioHost: String = "") {
+    /// Retry captures that cannot be sent as they are, optionally moving them to another scan.
+    func retry(ids: Set<String>, target: CaptureTarget? = nil) {
         work.async {
-            for index in self.pending.indices where self.pending[index].blockedReason != nil {
+            for index in self.pending.indices where ids.contains(self.pending[index].id) {
                 var item = self.pending[index]
                 item.blockedReason = nil
-                if let sessionId {
-                    item.sessionId = sessionId
-                    item.studioKey = studioKey
-                    item.studioHost = studioHost
+                if let target {
+                    item.sessionId = target.sessionId
+                    item.studioKey = target.studioKey
+                    item.studioHost = target.studioHost
                 }
                 self.pending[index] = item
                 self.attempts[item.id] = nil
@@ -195,16 +216,25 @@ final class UploadQueue: ObservableObject {
         wakeUp?.cancel()
         wakeUp = nil
         var hold: String?
+        var wrongStudio: Set<String> = []
         var nextTry: Date?
 
-        for item in pending where inFlight.count < Self.maxConcurrent {
+        for item in pending {
             guard item.blockedReason == nil, inFlight[item.id] == nil else { continue }
+            let next = destination?(item) ?? .hold(nil)
+            if case .wrongStudio = next {
+                wrongStudio.insert(item.id)
+                continue
+            }
+            guard inFlight.count < Self.maxConcurrent else { continue }
             let notBefore = attempts[item.id]?.notBefore ?? .distantPast
             if notBefore > Date() {
                 nextTry = min(nextTry ?? notBefore, notBefore)
                 continue
             }
-            switch destination?(item) ?? .hold(nil) {
+            switch next {
+            case .wrongStudio:
+                break
             case .hold(let reason):
                 hold = hold ?? reason
             case .send(let request):
@@ -221,6 +251,7 @@ final class UploadQueue: ObservableObject {
         DispatchQueue.main.async {
             if self.isSending != sending { self.isSending = sending }
             if self.holdReason != hold { self.holdReason = hold }
+            if self.wrongStudioIds != wrongStudio { self.wrongStudioIds = wrongStudio }
         }
     }
 
@@ -268,6 +299,12 @@ final class UploadQueue: ObservableObject {
             remove(item.id)
             publish()
             DispatchQueue.main.async { self.onUploaded?(item) }
+        case 401, 403:
+            // Sign in again first; if Studio still refuses, say so instead of retrying forever.
+            attempts[item.id, default: Attempt()].signInErrors += 1
+            let giveUp = attempts[item.id]?.signInErrors ?? 0 >= Self.maxSignInErrors
+            failed(item, reason: "Studio refused the sign-in. Check the API token.", permanent: giveUp, isServerError: false)
+            if !giveUp { DispatchQueue.main.async { self.onSignInNeeded?() } }
         case 404:
             failed(item, reason: "This scan no longer exists in Studio", permanent: true, isServerError: false)
         case 400, 413, 415, 422:

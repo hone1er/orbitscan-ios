@@ -185,7 +185,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         }
     }
 
-    var onScheduledShutter: ((String, Double) -> Void)?
+    var onScheduledShutter: ((String, Double, CaptureTarget) -> Void)?
     var onRemoteTorchChange: ((Bool) -> Void)?
 
     /// Photos saved on this iPhone that Studio has not confirmed yet.
@@ -256,6 +256,11 @@ final class OrbitSyncManager: NSObject, ObservableObject {
                     if count == 0 { self.endBackgroundTask() }
                 }
             }
+
+        uploads.onSignInNeeded = { [weak self] in
+            guard let self, self.isConnected else { return }
+            self.connectionLost()
+        }
 
         pathMonitor.pathUpdateHandler = { [weak self] _ in self?.networkChanged() }
         pathMonitor.start(queue: .main)
@@ -333,12 +338,21 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         for name in hosts {
             trustedLocalCerts.removeValue(forKey: name)
             trustedKeys.removeValue(forKey: name)
+            seenKeys.removeValue(forKey: name)
         }
         let snapshot = trustedLocalCerts
         let keys = trustedKeys
         lock.unlock()
         UserDefaults.standard.set(snapshot, forKey: Self.trustedCertsStorageKey)
         UserDefaults.standard.set(keys, forKey: Self.trustedKeysStorageKey)
+
+        // Stop talking to it now, and make the next connection check the certificate again.
+        if wantsConnection, hosts.contains(currentStudioHost) {
+            disconnect()
+            statusMessage = "Studio is no longer trusted. Disconnected."
+        }
+        uploads.resume(restart: true)
+        urlSession.reset {}
     }
 
     /// True when the user already approved this Studio's key, under this address or another one.
@@ -351,13 +365,14 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         if trustedLocalCerts[name] != certSHA256 || trustedKeys[name] != keySHA256 {
             trustedKeys[name] = keySHA256
             UserDefaults.standard.set(trustedKeys, forKey: Self.trustedKeysStorageKey)
-            var certs = trustedLocalCerts
-            certs[name] = certSHA256
-            UserDefaults.standard.set(certs, forKey: Self.trustedCertsStorageKey)
             DispatchQueue.main.async {
                 self.lock.lock()
-                self.trustedLocalCerts[name] = certSHA256
-                self.lock.unlock()
+                defer { self.lock.unlock() }
+                // The user may have revoked this Studio in the meantime.
+                if self.trustedKeys[name] == keySHA256 {
+                    self.trustedLocalCerts[name] = certSHA256
+                    UserDefaults.standard.set(self.trustedLocalCerts, forKey: Self.trustedCertsStorageKey)
+                }
             }
         }
         return true
@@ -369,10 +384,11 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         lock.unlock()
     }
 
-    private func seenKey(host: String) -> String {
+    /// The Studio key for an address: from this run's connection, else the one the user approved earlier.
+    private func studioKey(host: String) -> String {
         lock.lock()
         defer { lock.unlock() }
-        return seenKeys[host.lowercased()] ?? ""
+        return seenKeys[host.lowercased()] ?? trustedKeys[host.lowercased()] ?? ""
     }
 
     private func lookupTrustedFingerprint(forHost host: String) -> String? {
@@ -762,7 +778,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
 
         let timer = Timer(timeInterval: 3, repeats: true) { [weak self] _ in
             guard let self, self.isConnected else { return }
-            if Date().timeIntervalSince(self.lastMessageAt) > 10 {
+            if Date().timeIntervalSince(self.lastMessageAt) > 15 {
                 self.connectionLost()
             } else {
                 self.sendPing()
@@ -843,7 +859,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     // MARK: - Uploads (48MP HEIF + LiDAR Depth + Motion Telemetry)
 
     /// Save a photo on this iPhone, then send it to the Mac as soon as it can be reached.
-    func uploadCapture(payload: CapturedPhotoPayload, shotId: String, skewMs: Double) {
+    func uploadCapture(payload: CapturedPhotoPayload, shotId: String, skewMs: Double, target: CaptureTarget) {
         var fields = [
             "camera_role": "single",
             "pair_id": shotId,
@@ -867,10 +883,10 @@ final class OrbitSyncManager: NSObject, ObservableObject {
                 data: depthBin
             ))
         }
-        save(kind: .photo, shotId: shotId, fields: fields, files: files)
+        save(kind: .photo, shotId: shotId, target: target, fields: fields, files: files)
     }
 
-    func uploadFocusBracket(images: [Data], shotId: String) {
+    func uploadFocusBracket(images: [Data], shotId: String, target: CaptureTarget) {
         let fields = [
             "camera_role": "single",
             "pair_id": shotId,
@@ -885,18 +901,28 @@ final class OrbitSyncManager: NSObject, ObservableObject {
                 data: data
             )
         }
-        save(kind: .focusStack, shotId: shotId, fields: fields, files: files)
+        save(kind: .focusStack, shotId: shotId, target: target, fields: fields, files: files)
     }
 
-    private func save(kind: PendingUpload.Kind, shotId: String, fields: [String: String], files: [UploadAttachment]) {
+    /// The scan and Mac that are open now. Take this when the shutter is pressed, not when the photo is ready:
+    /// a focus stack takes seconds, and the user may have opened another scan by then.
+    func captureTarget() -> CaptureTarget {
+        let host = currentStudioHost
+        return CaptureTarget(sessionId: sessionId, studioKey: studioKey(host: host), studioHost: host)
+    }
+
+    private func save(
+        kind: PendingUpload.Kind,
+        shotId: String,
+        target: CaptureTarget,
+        fields: [String: String],
+        files: [UploadAttachment]
+    ) {
         DispatchQueue.main.async {
-            let host = self.currentStudioHost
             self.uploads.add(
                 kind: kind,
                 shotId: shotId,
-                sessionId: self.sessionId,
-                studioKey: self.seenKey(host: host),
-                studioHost: host,
+                target: target,
                 fields: fields,
                 attachments: files
             ) { error in
@@ -915,20 +941,15 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         URLComponents(string: activeBase ?? hubBaseURL)?.host?.lowercased() ?? ""
     }
 
-    /// Send refused photos to the scan that is open now.
-    func sendBlockedToCurrentScan() {
-        let host = currentStudioHost
-        uploads.retryBlocked(sessionId: sessionId, studioKey: seenKey(host: host), studioHost: host)
-    }
 
     /// Called on the upload queue's thread.
     private func uploadDestination(for item: PendingUpload) -> UploadQueue.Destination {
         DispatchQueue.main.sync {
             guard isConnected, let base = activeBase else { return .hold("Waiting for Studio") }
             let host = currentStudioHost
-            let key = seenKey(host: host)
-            let sameMac = item.studioHost == host || item.studioKey.isEmpty || key.isEmpty || item.studioKey == key
-            guard sameMac else { return .hold("Taken for a different Mac") }
+            guard CaptureTarget.isSameStudio(
+                itemKey: item.studioKey, itemHost: item.studioHost, key: studioKey(host: host), host: host
+            ) else { return .wrongStudio }
             let endpoint = item.kind == .photo ? "upload" : "upload-focus-bracket"
             guard let session = Self.encodedSessionPathSegment(item.sessionId),
                   let url = URL(string: "\(base)/api/sessions/\(session)/\(endpoint)") else {
@@ -1007,12 +1028,14 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         } else if type == "fire_shutter",
                   let shotId = msg["pair_id"] as? String,
                   let fireAtServerMs = msg["fire_at_server_ms"] as? Double {
+            // Remember which scan this shot is for before waiting for the shutter moment.
+            let target = DispatchQueue.main.sync { self.captureTarget() }
             let targetLocalMs = fireAtServerMs - clockOffsetMs
             let delaySec = max(0.0, (targetLocalMs - Date().timeIntervalSince1970 * 1000.0) / 1000.0)
             DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + delaySec) { [weak self] in
                 guard let self = self else { return }
                 let actualServerMs = Date().timeIntervalSince1970 * 1000.0 + self.clockOffsetMs
-                self.onScheduledShutter?(shotId, actualServerMs - fireAtServerMs)
+                self.onScheduledShutter?(shotId, actualServerMs - fireAtServerMs, target)
             }
         } else if type == "set_torch", let enabled = msg["enabled"] as? Bool {
             DispatchQueue.main.async {

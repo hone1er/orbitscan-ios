@@ -81,13 +81,16 @@ let config = URLSessionConfiguration.ephemeral
 config.protocolClasses = [FakeStudio.self]
 let session = URLSession(configuration: config)
 nonisolated(unsafe) var online = true
+nonisolated(unsafe) var connectedMac = "mac-a"
 
 func makeQueue() -> UploadQueue {
     let queue = UploadQueue(directory: root, urlSession: session)
     queue.destination = { item in
-        online
-            ? .send(URLRequest(url: URL(string: "https://studio.local/api/sessions/\(item.sessionId)/upload")!))
-            : .hold("Not connected")
+        guard online else { return .hold("Not connected") }
+        guard CaptureTarget.isSameStudio(itemKey: item.studioKey, itemHost: item.studioHost, key: connectedMac, host: "h") else {
+            return .wrongStudio
+        }
+        return .send(URLRequest(url: URL(string: "https://studio.local/api/sessions/\(item.sessionId)/upload")!))
     }
     return queue
 }
@@ -96,7 +99,7 @@ func add(_ queue: UploadQueue, _ count: Int) {
     var saved = 0
     for n in 0..<count {
         queue.add(
-            kind: .photo, shotId: "shot_\(n)", sessionId: "scan_a", studioKey: "k", studioHost: "h",
+            kind: .photo, shotId: "shot_\(n)", target: CaptureTarget(sessionId: "scan_a", studioKey: "mac-a", studioHost: "h"),
             fields: ["pair_id": "shot_\(n)"],
             attachments: [UploadAttachment(field: "file", filename: "a.heic", mimeType: "image/heic", data: Data("PHOTO-BYTES".utf8))]
         ) { error in
@@ -137,9 +140,36 @@ add(queue, 1)
 check(wait { queue.items.count == 1 }, "other photos keep sending")
 queue = makeQueue()
 check(queue.blockedItems.count == 1 && filesOnDisk() == 1, "the refused photo survives a restart")
-queue.retryBlocked(sessionId: "scan_b", studioKey: "k", studioHost: "h")
+let scanB = CaptureTarget(sessionId: "scan_b", studioKey: "mac-a", studioHost: "h")
+queue.retry(ids: Set(queue.blockedItems.map(\.id)), target: scanB)
 check(wait { queue.items.isEmpty }, "it can be sent to another scan")
 check(FakeStudio.paths.last == "/api/sessions/scan_b/upload", "it went to the scan the user chose")
+
+// Photos never go to a different Mac by themselves, even one that now has the same address
+FakeStudio.reset()
+connectedMac = "mac-b"
+add(queue, 2)
+check(wait { queue.wrongStudioIds.count == 2 }, "photos for another Mac are held")
+check(!wait(1) { FakeStudio.requests > 0 }, "nothing was sent to the wrong Mac")
+connectedMac = "mac-a"
+queue.resume()
+check(wait { queue.items.isEmpty && queue.wrongStudioIds.isEmpty }, "they send when the right Mac is back")
+typealias T = CaptureTarget
+check(!T.isSameStudio(itemKey: "a", itemHost: "h", key: "b", host: "h"), "same address, different Mac: refused")
+check(T.isSameStudio(itemKey: "a", itemHost: "usb", key: "a", host: "wifi"), "same Mac, different address: accepted")
+check(!T.isSameStudio(itemKey: "", itemHost: "h", key: "b", host: "other"), "unknown Mac, different address: refused")
+check(!T.isSameStudio(itemKey: "", itemHost: "", key: "b", host: ""), "nothing known: refused")
+
+// A rejected sign-in asks to sign in again, then stops with a clear reason
+FakeStudio.reset(fallback: .status(401))
+var signIns = 0
+queue.onSignInNeeded = { signIns += 1; queue.resume() }
+add(queue, 1)
+check(wait(20) { queue.blockedItems.count == 1 }, "a refused sign-in is explained, not retried forever")
+check(signIns == 2 && FakeStudio.requests == 3, "it tried to sign in again first")
+FakeStudio.reset()
+queue.retry(ids: Set(queue.blockedItems.map(\.id)))
+check(wait { queue.items.isEmpty }, "it sends once the token is right")
 
 // 4. A half-written capture from a crash is cleaned up
 try FileManager.default.createDirectory(at: root.appendingPathComponent("partial-x"), withIntermediateDirectories: true)
@@ -151,7 +181,7 @@ try FileManager.default.removeItem(at: root)
 try Data().write(to: root)
 var failure: Error?
 queue.add(
-    kind: .photo, shotId: "s", sessionId: "scan_a", studioKey: "", studioHost: "", fields: [:],
+    kind: .photo, shotId: "s", target: CaptureTarget(sessionId: "scan_a", studioKey: "", studioHost: ""), fields: [:],
     attachments: [UploadAttachment(field: "file", filename: "a", mimeType: "image/heic", data: Data("PHOTO-BYTES".utf8))]
 ) { failure = $0 }
 check(wait { failure != nil }, "a failed save is reported, never silent")

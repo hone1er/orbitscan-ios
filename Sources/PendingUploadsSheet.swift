@@ -9,6 +9,11 @@ struct PendingUploadsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var confirmDelete = false
 
+    /// Photos that will not send until the user decides.
+    private var needsDecision: Set<String> {
+        Set(uploads.blockedItems.map(\.id)).union(uploads.wrongStudioIds)
+    }
+
     private var summary: String {
         if uploads.items.isEmpty { return "Every photo is on your Mac." }
         if !sync.isConnected { return "These photos are safe on this iPhone. They send by themselves when Studio is back." }
@@ -34,7 +39,8 @@ struct PendingUploadsSheet: View {
                                     Spacer()
                                     Text(item.createdAt, style: .time).foregroundColor(.secondary)
                                 }
-                                if let reason = item.blockedReason {
+                                if let reason = item.blockedReason
+                                    ?? (uploads.wrongStudioIds.contains(item.id) ? "Taken for a different Mac" : nil) {
                                     Text(reason).font(.caption).foregroundColor(.red)
                                 }
                             }
@@ -42,16 +48,18 @@ struct PendingUploadsSheet: View {
                     }
                 }
 
-                if !uploads.blockedItems.isEmpty {
+                if !needsDecision.isEmpty {
                     Section {
-                        Button("Try again") { uploads.retryBlocked() }
-                        Button("Send to the scan that is open now") { sync.sendBlockedToCurrentScan() }
+                        Button("Try again") { uploads.retry(ids: needsDecision) }
+                        Button("Send to the scan that is open now") {
+                            uploads.retry(ids: needsDecision, target: sync.captureTarget())
+                        }
                             .disabled(!sync.isConnected)
                         Button("Delete from this iPhone", role: .destructive) { confirmDelete = true }
                     } header: {
-                        Text("Studio did not accept \(uploads.blockedItems.count)")
+                        Text("\(needsDecision.count) need your decision")
                     } footer: {
-                        Text("Nothing is deleted unless you choose to.")
+                        Text("Nothing is deleted unless you choose to. Photos for another Mac send by themselves when you connect to it again.")
                     }
                 }
             }
@@ -63,8 +71,8 @@ struct PendingUploadsSheet: View {
                 }
             }
             .confirmationDialog("Delete these photos?", isPresented: $confirmDelete, titleVisibility: .visible) {
-                Button("Delete \(uploads.blockedItems.count)", role: .destructive) {
-                    uploads.delete(ids: Set(uploads.blockedItems.map(\.id)))
+                Button("Delete \(needsDecision.count)", role: .destructive) {
+                    uploads.delete(ids: needsDecision)
                 }
             } message: {
                 Text("They are not on your Mac. This cannot be undone.")

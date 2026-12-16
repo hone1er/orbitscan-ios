@@ -749,6 +749,11 @@ extension PrecisionCameraController: AVCapturePhotoCaptureDelegate {
         didFinishProcessingPhoto photo: AVCapturePhoto,
         error: Error?
     ) {
+        // Everything about the photo in progress is used only on sessionQueue, where captures start.
+        sessionQueue.async { self.processed(photo, error: error) }
+    }
+
+    private func processed(_ photo: AVCapturePhoto, error: Error?) {
         if let error = error {
             DispatchQueue.main.async {
                 self.lastStatus = "Capture failed: \(error.localizedDescription)"
@@ -775,6 +780,10 @@ extension PrecisionCameraController: AVCapturePhotoCaptureDelegate {
         didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings,
         error: Error?
     ) {
+        sessionQueue.async { self.finishCapture(error: error) }
+    }
+
+    private func finishCapture(error: Error?) {
         let callback = pendingCompletion
         pendingCompletion = nil
 

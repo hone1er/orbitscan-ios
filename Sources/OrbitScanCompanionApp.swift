@@ -317,8 +317,8 @@ struct ContentView: View {
             sync.hubBaseURL = hubURL
             sync.sessionId = sessionId
             sync.pinnedCertSHA256 = certPinSHA256
-            sync.onScheduledShutter = { shotId, skewMs in
-                triggerShutterCapture(shotId: shotId, skewMs: skewMs)
+            sync.onScheduledShutter = { shotId, skewMs, target in
+                triggerShutterCapture(shotId: shotId, skewMs: skewMs, target: target)
             }
             sync.onRemoteTorchChange = { enabled in
                 camera.setTorch(enabled: enabled)
@@ -411,7 +411,7 @@ struct ContentView: View {
             Button {
                 localShotCounter += 1
                 let shotId = String(format: "shot_%03d", localShotCounter)
-                triggerShutterCapture(shotId: shotId, skewMs: 0)
+                triggerShutterCapture(shotId: shotId, skewMs: 0, target: sync.captureTarget())
             } label: {
                 ZStack {
                     Circle()
@@ -469,7 +469,7 @@ struct ContentView: View {
         return String(format: "ISO %.0f · 1/%ds · F %.2f", camera.currentISO, denom, camera.currentLensPosition)
     }
 
-    private func triggerShutterCapture(shotId: String, skewMs: Double) {
+    private func triggerShutterCapture(shotId: String, skewMs: Double, target: CaptureTarget) {
         DispatchQueue.main.async {
             let haptic = UIImpactFeedbackGenerator(style: .medium)
             haptic.impactOccurred()
@@ -482,14 +482,14 @@ struct ContentView: View {
         if focusStackEnabled {
             camera.captureFocusBracket { imgs in
                 if imgs.count >= 2 {
-                    sync.uploadFocusBracket(images: imgs, shotId: shotId)
+                    sync.uploadFocusBracket(images: imgs, shotId: shotId, target: target)
                 } else if let only = imgs.first {
                     // Nothing to stack (fixed-focus camera, or the other shots failed): keep it as a normal photo.
                     let payload = CapturedPhotoPayload(
                         imageData: only, fileExtension: "heic", mimeType: "image/heic",
                         depthBin: nil, depthMeta: nil, motionMeta: nil, cameraMeta: nil
                     )
-                    sync.uploadCapture(payload: payload, shotId: shotId, skewMs: skewMs)
+                    sync.uploadCapture(payload: payload, shotId: shotId, skewMs: skewMs, target: target)
                 } else {
                     photoNotTaken()
                 }
@@ -500,7 +500,7 @@ struct ContentView: View {
                     photoNotTaken()
                     return
                 }
-                sync.uploadCapture(payload: payload, shotId: shotId, skewMs: skewMs)
+                sync.uploadCapture(payload: payload, shotId: shotId, skewMs: skewMs, target: target)
             }
         }
     }

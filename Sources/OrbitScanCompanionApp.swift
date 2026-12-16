@@ -69,7 +69,7 @@ struct ContentView: View {
 
     /// Photos can be taken while Studio is away: they are saved here and sent later.
     private var canCapture: Bool {
-        !sessionId.isEmpty && !camera.isCapturingBracket
+        !sessionId.isEmpty && !camera.isCapturingBracket && !camera.isTakingPhoto
     }
 
     var body: some View {
@@ -410,9 +410,12 @@ struct ContentView: View {
 
             // Center: Big Tactile Shutter Button
             Button {
+                camera.isTakingPhoto = true // now, so a quick second tap cannot count as a photo
                 localShotCounter += 1
                 let shotId = String(format: "shot_%03d", localShotCounter)
-                triggerShutterCapture(shotId: shotId, skewMs: 0, target: sync.captureTarget())
+                triggerShutterCapture(shotId: shotId, skewMs: 0, target: sync.captureTarget()) {
+                    localShotCounter -= 1 // no photo, so the next one gets this number
+                }
             } label: {
                 ZStack {
                     Circle()
@@ -421,7 +424,7 @@ struct ContentView: View {
                     Circle()
                         .fill(canCapture ? Color.white : Color.gray.opacity(0.5))
                         .frame(width: 60, height: 60)
-                    if camera.isCapturingBracket {
+                    if camera.isCapturingBracket || camera.isTakingPhoto {
                         ProgressView()
                             .tint(.black)
                     }
@@ -470,18 +473,23 @@ struct ContentView: View {
         return String(format: "ISO %.0f · 1/%ds · F %.2f", camera.currentISO, denom, camera.currentLensPosition)
     }
 
-    private func triggerShutterCapture(shotId: String, skewMs: Double, target: CaptureTarget) {
-        DispatchQueue.main.async {
-            let haptic = UIImpactFeedbackGenerator(style: .medium)
-            haptic.impactOccurred()
-            withAnimation(.easeOut(duration: 0.12)) { shutterFlash = true }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
-                withAnimation(.easeIn(duration: 0.16)) { shutterFlash = false }
-            }
+    /// Flash and vibrate. Runs only once the camera is really taking the photo.
+    private func photoStarted() {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        withAnimation(.easeOut(duration: 0.12)) { shutterFlash = true }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
+            withAnimation(.easeIn(duration: 0.16)) { shutterFlash = false }
         }
+    }
 
+    private func triggerShutterCapture(
+        shotId: String,
+        skewMs: Double,
+        target: CaptureTarget,
+        onNoPhoto: (() -> Void)? = nil
+    ) {
         if focusStackEnabled {
-            camera.captureFocusBracket { imgs in
+            camera.captureFocusBracket(started: photoStarted) { imgs in
                 if imgs.count >= 2 {
                     sync.uploadFocusBracket(images: imgs, shotId: shotId, target: target)
                 } else if let only = imgs.first {
@@ -492,13 +500,13 @@ struct ContentView: View {
                     )
                     sync.uploadCapture(payload: payload, shotId: shotId, skewMs: skewMs, target: target)
                 } else {
-                    photoNotTaken()
+                    photoNotTaken(onNoPhoto)
                 }
             }
         } else {
-            camera.captureFullResolutionPhoto { payload in
+            camera.captureFullResolutionPhoto(started: photoStarted) { payload in
                 guard let payload = payload else {
-                    photoNotTaken()
+                    photoNotTaken(onNoPhoto)
                     return
                 }
                 sync.uploadCapture(payload: payload, shotId: shotId, skewMs: skewMs, target: target)
@@ -506,9 +514,10 @@ struct ContentView: View {
         }
     }
 
-    /// The screen already flashed, so say clearly that there is no photo.
-    private func photoNotTaken() {
+    /// Say clearly that there is no photo.
+    private func photoNotTaken(_ onNoPhoto: (() -> Void)?) {
         DispatchQueue.main.async {
+            onNoPhoto?()
             UINotificationFeedbackGenerator().notificationOccurred(.error)
             sync.statusMessage = "Photo not taken. \(camera.lastStatus)"
         }

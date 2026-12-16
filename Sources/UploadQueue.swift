@@ -1,0 +1,376 @@
+// SPDX-License-Identifier: MPL-2.0
+import Combine
+import Foundation
+
+/// One capture (a photo, or a focus stack) saved on this iPhone until Studio confirms it has it.
+struct PendingUpload: Codable, Identifiable, Equatable {
+    enum Kind: String, Codable {
+        case photo
+        case focusStack
+    }
+
+    struct File: Codable, Equatable {
+        let field: String
+        let filename: String
+        let mimeType: String
+        let storedName: String
+    }
+
+    /// Unique per capture. Studio uses it to store a resent photo only once.
+    let id: String
+    let kind: Kind
+    let shotId: String
+    var sessionId: String
+    /// Identity of the Mac the photo was taken for, so it is never sent to a different Studio by mistake.
+    var studioKey: String
+    var studioHost: String
+    let fields: [String: String]
+    let files: [File]
+    let createdAt: Date
+    /// Set when Studio refused the photo. It stays on the iPhone until the user decides what to do.
+    var blockedReason: String?
+}
+
+/// A file to store with a new capture.
+struct UploadAttachment {
+    let field: String
+    let filename: String
+    let mimeType: String
+    let data: Data
+}
+
+/// Saves captures to disk first, then sends them to Studio in order, retrying until each one is confirmed.
+/// A capture's files are deleted only after Studio answers with the stored frame, or the user deletes them.
+final class UploadQueue: ObservableObject {
+    enum Destination {
+        case send(URLRequest)
+        /// Not possible right now (for example, not connected). The capture stays queued.
+        case hold(String?)
+    }
+
+    @Published private(set) var items: [PendingUpload] = []
+    @Published private(set) var isSending = false
+    @Published private(set) var holdReason: String?
+
+    var waitingCount: Int { items.count }
+    var blockedItems: [PendingUpload] { items.filter { $0.blockedReason != nil } }
+
+    /// Builds the request (URL + auth) for a capture. Called on the queue's own thread.
+    var destination: ((PendingUpload) -> Destination)?
+    /// Called on the main thread after Studio confirmed a capture.
+    var onUploaded: ((PendingUpload) -> Void)?
+
+    private struct Attempt {
+        var failures = 0
+        var serverErrors = 0
+        var notBefore = Date.distantPast
+    }
+
+    private static let manifestName = "upload.json"
+    private static let maxConcurrent = 2
+    private static let maxServerErrors = 8
+
+    private let directory: URL
+    private let urlSession: URLSession
+    private let work = DispatchQueue(label: "org.orbitscan.ios.uploads", qos: .userInitiated)
+
+    // Everything below is used only on `work`.
+    private var pending: [PendingUpload] = []
+    private var attempts: [String: Attempt] = [:]
+    private var inFlight: [String: URLSessionTask] = [:]
+    private var restarting: Set<String> = []
+    private var wakeUp: DispatchWorkItem?
+
+    init(directory: URL, urlSession: URLSession) {
+        self.directory = directory
+        self.urlSession = urlSession
+        work.sync { self.loadFromDisk() }
+        items = pending
+    }
+
+    static func defaultDirectory() -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        return base.appendingPathComponent("PendingUploads", isDirectory: true)
+    }
+
+    // MARK: - Public API
+
+    /// Save a capture to disk, then send it. `completion` runs on the main thread; an error means it was NOT saved.
+    func add(
+        kind: PendingUpload.Kind,
+        shotId: String,
+        sessionId: String,
+        studioKey: String,
+        studioHost: String,
+        fields: [String: String],
+        attachments: [UploadAttachment],
+        completion: @escaping (Error?) -> Void
+    ) {
+        work.async {
+            let files = attachments.enumerated().map { index, item in
+                PendingUpload.File(
+                    field: item.field,
+                    filename: item.filename,
+                    mimeType: item.mimeType,
+                    storedName: "file_\(index)"
+                )
+            }
+            let item = PendingUpload(
+                id: UUID().uuidString.lowercased(),
+                kind: kind,
+                shotId: shotId,
+                sessionId: sessionId,
+                studioKey: studioKey,
+                studioHost: studioHost,
+                fields: fields,
+                files: files,
+                createdAt: Date(),
+                blockedReason: nil
+            )
+            do {
+                try self.writeToDisk(item, attachments: attachments)
+                self.pending.append(item)
+                self.publish()
+                self.sendNext()
+                DispatchQueue.main.async { completion(nil) }
+            } catch {
+                DispatchQueue.main.async { completion(error) }
+            }
+        }
+    }
+
+    /// Try again now, ignoring any waiting time. Call when the connection comes back.
+    /// `restart` also resends uploads that were running on a connection that has since dropped.
+    func resume(restart: Bool = false) {
+        work.async {
+            for id in self.attempts.keys {
+                self.attempts[id]?.notBefore = .distantPast
+            }
+            if restart {
+                // Safe: Studio recognises the capture's ID if the first attempt did get through.
+                for (id, task) in self.inFlight {
+                    self.restarting.insert(id)
+                    task.cancel()
+                }
+            }
+            self.sendNext()
+        }
+    }
+
+    /// Retry captures Studio refused, optionally moving them to another scan.
+    func retryBlocked(sessionId: String? = nil, studioKey: String = "", studioHost: String = "") {
+        work.async {
+            for index in self.pending.indices where self.pending[index].blockedReason != nil {
+                var item = self.pending[index]
+                item.blockedReason = nil
+                if let sessionId {
+                    item.sessionId = sessionId
+                    item.studioKey = studioKey
+                    item.studioHost = studioHost
+                }
+                self.pending[index] = item
+                self.attempts[item.id] = nil
+                try? self.writeManifest(item)
+            }
+            self.publish()
+            self.sendNext()
+        }
+    }
+
+    /// Permanently delete a capture from this iPhone. Only ever called after the user confirms.
+    func delete(ids: Set<String>) {
+        work.async {
+            for id in ids {
+                self.inFlight[id]?.cancel()
+                self.remove(id)
+            }
+            self.publish()
+            self.sendNext()
+        }
+    }
+
+    // MARK: - Sending (on `work`)
+
+    private func sendNext() {
+        wakeUp?.cancel()
+        wakeUp = nil
+        var hold: String?
+        var nextTry: Date?
+
+        for item in pending where inFlight.count < Self.maxConcurrent {
+            guard item.blockedReason == nil, inFlight[item.id] == nil else { continue }
+            let notBefore = attempts[item.id]?.notBefore ?? .distantPast
+            if notBefore > Date() {
+                nextTry = min(nextTry ?? notBefore, notBefore)
+                continue
+            }
+            switch destination?(item) ?? .hold(nil) {
+            case .hold(let reason):
+                hold = hold ?? reason
+            case .send(let request):
+                start(item, request: request)
+            }
+        }
+
+        if let nextTry {
+            let wake = DispatchWorkItem { [weak self] in self?.sendNext() }
+            wakeUp = wake
+            work.asyncAfter(deadline: .now() + max(0.05, nextTry.timeIntervalSinceNow), execute: wake)
+        }
+        let sending = !inFlight.isEmpty
+        DispatchQueue.main.async {
+            if self.isSending != sending { self.isSending = sending }
+            if self.holdReason != hold { self.holdReason = hold }
+        }
+    }
+
+    private func start(_ item: PendingUpload, request baseRequest: URLRequest) {
+        let boundary = "OrbitScan-\(UUID().uuidString)"
+        let bodyURL = FileManager.default.temporaryDirectory.appendingPathComponent("upload-\(UUID().uuidString)")
+        do {
+            try writeBody(for: item, boundary: boundary, to: bodyURL)
+        } catch {
+            try? FileManager.default.removeItem(at: bodyURL)
+            failed(item, reason: "Could not read the saved photo", permanent: false, isServerError: false)
+            return
+        }
+
+        var request = baseRequest
+        request.httpMethod = "POST"
+        request.timeoutInterval = 90
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+
+        let task = urlSession.uploadTask(with: request, fromFile: bodyURL) { [weak self] data, response, error in
+            try? FileManager.default.removeItem(at: bodyURL)
+            guard let self else { return }
+            self.work.async {
+                self.inFlight[item.id] = nil
+                self.finish(item, data: data, response: response as? HTTPURLResponse, error: error)
+                self.sendNext()
+            }
+        }
+        inFlight[item.id] = task
+        task.resume()
+    }
+
+    private func finish(_ item: PendingUpload, data: Data?, response: HTTPURLResponse?, error: Error?) {
+        let wasRestarted = restarting.remove(item.id) != nil
+        if let error {
+            // Cancelled on purpose after a reconnect: send again straight away.
+            if wasRestarted, (error as? URLError)?.code == .cancelled { return }
+            failed(item, reason: error.localizedDescription, permanent: false, isServerError: false)
+            return
+        }
+        let status = response?.statusCode ?? 0
+        let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        switch status {
+        case 200 where json?["id"] is String:
+            remove(item.id)
+            publish()
+            DispatchQueue.main.async { self.onUploaded?(item) }
+        case 404:
+            failed(item, reason: "This scan no longer exists in Studio", permanent: true, isServerError: false)
+        case 400, 413, 415, 422:
+            let detail = json?["detail"] as? String
+            failed(item, reason: detail ?? "Studio could not accept this photo (\(status))", permanent: true, isServerError: false)
+        default:
+            failed(item, reason: "Studio had a problem (\(status))", permanent: false, isServerError: status >= 500)
+        }
+    }
+
+    private func failed(_ item: PendingUpload, reason: String, permanent: Bool, isServerError: Bool) {
+        var attempt = attempts[item.id] ?? Attempt()
+        attempt.failures += 1
+        attempt.serverErrors += isServerError ? 1 : 0
+        attempt.notBefore = Date().addingTimeInterval(min(15, pow(2, Double(attempt.failures - 1))))
+        attempts[item.id] = attempt
+
+        guard permanent || attempt.serverErrors >= Self.maxServerErrors,
+              let index = pending.firstIndex(where: { $0.id == item.id }) else { return }
+        pending[index].blockedReason = reason
+        try? writeManifest(pending[index])
+        publish()
+    }
+
+    private func publish() {
+        let snapshot = pending
+        DispatchQueue.main.async { self.items = snapshot }
+    }
+
+    // MARK: - Disk (on `work`)
+
+    private func folder(_ id: String) -> URL {
+        directory.appendingPathComponent(id, isDirectory: true)
+    }
+
+    private func loadFromDisk() {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        var folderURL = directory
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? folderURL.setResourceValues(values)
+
+        let decoder = JSONDecoder()
+        let folders = (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        for url in folders {
+            if url.lastPathComponent.hasPrefix("partial-") {
+                // The app closed while this was being written, so the capture was never reported as saved.
+                try? fm.removeItem(at: url)
+            } else if let data = try? Data(contentsOf: url.appendingPathComponent(Self.manifestName)),
+                      let item = try? decoder.decode(PendingUpload.self, from: data) {
+                pending.append(item)
+            }
+        }
+        pending.sort { $0.createdAt < $1.createdAt }
+    }
+
+    private func writeToDisk(_ item: PendingUpload, attachments: [UploadAttachment]) throws {
+        let fm = FileManager.default
+        let partial = directory.appendingPathComponent("partial-\(item.id)", isDirectory: true)
+        do {
+            try fm.createDirectory(at: partial, withIntermediateDirectories: true)
+            for (file, attachment) in zip(item.files, attachments) {
+                try attachment.data.write(to: partial.appendingPathComponent(file.storedName))
+            }
+            try JSONEncoder().encode(item).write(to: partial.appendingPathComponent(Self.manifestName))
+            // The rename makes the capture appear complete or not at all.
+            try fm.moveItem(at: partial, to: folder(item.id))
+        } catch {
+            try? fm.removeItem(at: partial)
+            throw error
+        }
+    }
+
+    private func writeManifest(_ item: PendingUpload) throws {
+        let url = folder(item.id).appendingPathComponent(Self.manifestName)
+        try JSONEncoder().encode(item).write(to: url, options: .atomic)
+    }
+
+    private func remove(_ id: String) {
+        try? FileManager.default.removeItem(at: folder(id))
+        pending.removeAll { $0.id == id }
+        attempts[id] = nil
+    }
+
+    private func writeBody(for item: PendingUpload, boundary: String, to url: URL) throws {
+        guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        func write(_ text: String) throws { try handle.write(contentsOf: Data(text.utf8)) }
+
+        for (name, value) in item.fields.merging(["upload_id": item.id], uniquingKeysWith: { _, new in new }) {
+            try write("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n")
+        }
+        for file in item.files {
+            try write("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(file.field)\"; filename=\"\(file.filename)\"\r\n")
+            try write("Content-Type: \(file.mimeType)\r\n\r\n")
+            let stored = folder(item.id).appendingPathComponent(file.storedName)
+            try handle.write(contentsOf: Data(contentsOf: stored, options: .mappedIfSafe))
+            try write("\r\n")
+        }
+        try write("--\(boundary)--\r\n")
+    }
+}

@@ -25,14 +25,16 @@ See [LICENSE](LICENSE) for the complete verbatim MPL-2.0 text.
 
 - **48MP HEIF & Apple ProRAW Pipeline:** Captures full native sensor resolution (`AVCapturePhotoOutput.maxPhotoDimensions`) — bypassing Mobile Safari's lower web-camera caps. When Apple ProRAW is enabled on Pro models, the app captures through the ProRAW pipeline and uploads the paired 48MP HEIC for direct OrbitScan Studio compatibility.
 - **Manual Photogrammetry Lock & Sliders:** Lock or fine-tune **ISO**, **shutter speed**, **focus lens position**, and **white balance (Kelvin + tint)** so lighting and focus never drift across 360° turntable captures.
-- **LiDAR & TrueDepth Depth Maps (Gracefully Optional):** Captures float32 `AVDepthData` sidecars (`_depth.bin` + `_depth.json`) and live center-point distance (`AVCaptureDepthDataOutput`) on Pro / TrueDepth iPhones, while falling back cleanly on non-Pro iPhones.
+- **LiDAR & TrueDepth Depth Maps (Gracefully Optional):** Captures float32 `AVDepthData` sidecars (`_depth.bin` + `_depth.json`) and live center-point distance (`AVCaptureDepthDataOutput`) on Pro / TrueDepth iPhones, while falling back cleanly on non-Pro iPhones. iOS limits photos to 12 MP while a depth map is attached; turn depth off in the camera settings for full 48MP photos.
+- **Photos Are Never Lost:** Every photo is saved on the iPhone first and deleted only after Studio confirms it. If Wi-Fi drops, the cable is unplugged, or Studio restarts, you can keep shooting; the app reconnects by itself and sends what is waiting, without duplicates.
+- **Live View (optional):** Switch it on in Studio or on the iPhone to see a small, low-resolution preview on your Mac while framing. Photos are still taken at full quality.
 - **CoreMotion Orientation Telemetry & Bubble Level:** Records live gravity vector, pitch, roll, yaw, and downward tilt elevation (`CMMotionManager`) alongside every frame upload for accurate photogrammetry alignment.
 - **3× Macro Focus Bracketing:** Steps optical focus across near / mid / far planes and uploads directly to Studio's `/api/sessions/{id}/upload-focus-bracket` focus-stacking pipeline.
 - **3-Way Studio Pairing:**
   1. **QR Code Scanner** (`AVCaptureMetadataOutput` reading Studio's Connect QR or permanent Bench QR sticker, enforcing `https://` local-LAN hosts with explicit user confirmation before switching hosts or pins)
   2. **Manual LAN URL + Session Picker** (works immediately with `.local` mDNS hostnames or LAN IPs; supports `POST /api/auth/session` when `ORBITSCAN_API_TOKEN` is enabled)
   3. **Bonjour / mDNS Browser** (`NWBrowser` for `_orbitscan._tcp` and `_https._tcp` — ready for Bonjour-advertising Studio servers on local Wi-Fi)
-- **Safe Local-Network TLS Trust (TOFU + SHA-256 Pinning):** Enforces `https://` / `wss://` (no cleartext token transmission), never blindly trusts arbitrary HTTPS hosts, verifies local LAN IPs via strict binary IPv4/IPv6 parsing, supports explicit SHA-256 leaf certificate pinning, and flags fingerprint changes on previously trusted LAN hosts.
+- **Safe Local-Network TLS Trust (TOFU + SHA-256 Pinning):** Enforces `https://` / `wss://` (no cleartext token transmission), never blindly trusts arbitrary HTTPS hosts, verifies local LAN IPs via strict binary IPv4/IPv6 parsing, supports explicit SHA-256 leaf certificate pinning, recognises an approved Studio by its public key across Wi-Fi and USB-C addresses, and flags fingerprint changes on previously trusted LAN hosts.
 - **Works with Every OrbitScan Rig Mode:** Synchronized WebSocket clock-offset shutter (`fire_shutter`) and remote torch control (`set_torch`) work identically with **Manual Lazy Susan**, **AutoRig Compact**, and **AutoRig XL**.
 
 ---

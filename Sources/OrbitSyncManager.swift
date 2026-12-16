@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+import Combine
 import CryptoKit
 import Foundation
 import Network
@@ -18,6 +19,8 @@ struct PendingCertificateTrust: Identifiable, Equatable {
     let id = UUID()
     let host: String
     let sha256: String
+    /// SHA-256 of the Studio's public key, which stays the same when its certificate is reissued.
+    let publicKeySHA256: String
     let commonName: String
     /// Non-nil when this host was previously trusted with a different SHA-256 fingerprint (cert rotation or MITM).
     let previousSha256: String?
@@ -143,12 +146,20 @@ struct PairingPayload: Identifiable, Equatable {
 /// Synchronizes auth, sessions, remote shutter triggers, clock offset, and 48MP + LiDAR uploads
 /// with OrbitScan Studio over HTTPS + WSS with strict local-network TLS certificate trust.
 final class OrbitSyncManager: NSObject, ObservableObject {
-    @Published var isConnected = false
+    @Published private(set) var isConnected = false
+    /// True from the moment the user connects until they disconnect, including while reconnecting.
+    @Published private(set) var wantsConnection = false
+    /// Studio asked this iPhone for a live camera view.
+    @Published private(set) var liveViewEnabled = false
+    /// False for older Studio versions, which have no live view.
+    @Published private(set) var studioSupportsLiveView = false
+    @Published private(set) var studioScanName: String?
+    /// Something the user must know about a photo that was not taken or not saved.
+    @Published var captureProblem: String?
     @Published var isAuthenticating = false
     @Published var authRequired = false
     @Published var rttMs: Double = 0
     @Published var clockOffsetMs: Double = 0
-    @Published var shotsUploaded = 0
     @Published var sessionFrameCount = 0
     @Published var statusMessage = "Disconnected"
     @Published var availableSessions: [StudioSessionSummary] = []
@@ -177,12 +188,40 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     var onScheduledShutter: ((String, Double) -> Void)?
     var onRemoteTorchChange: ((Bool) -> Void)?
 
+    /// Photos saved on this iPhone that Studio has not confirmed yet.
+    private(set) var uploads: UploadQueue!
+
     private static let trustedCertsStorageKey = "org.orbitscan.ios.trustedLocalCerts.v1"
+    private static let trustedKeysStorageKey = "org.orbitscan.ios.trustedStudioKeys.v1"
+    private static let addressesStorageKey = "org.orbitscan.ios.studioAddresses.v1"
+    private static let autoConnectStorageKey = "org.orbitscan.ios.autoConnect.v1"
+    private static let reconnectDelays: [Double] = [0.3, 1, 2, 3, 5]
 
     private var _pinnedCertSHA256: String = ""
     private var urlSession: URLSession!
     private var wsTask: URLSessionWebSocketTask?
     private var syncSamples: [(rtt: Double, offset: Double)] = []
+    /// host -> SHA-256 of the Studio public key the user approved. Studio keeps its key when its certificate is
+    /// reissued (USB-C plugged in, new Wi-Fi address), so one approval covers every address of the same Mac.
+    private var trustedKeys: [String: String] = [:]
+    /// host -> public key seen in the latest accepted TLS handshake.
+    private var seenKeys: [String: String] = [:]
+    /// Only the address the user chose may raise a trust prompt; other known addresses are tried silently.
+    private var promptHost = ""
+
+    // Connection state below is used only on the main thread.
+    private var activeBase: String?
+    private var knownAddresses: [String] = []
+    private var connectionAttempt = 0
+    private var failedAttempts = 0
+    private var reconnectWork: DispatchWorkItem?
+    private var heartbeat: Timer?
+    private var lastMessageAt = Date.distantPast
+    private var liveFrameInFlight = false
+    private var announcedClockSync = false
+    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    private var pendingCountObserver: AnyCancellable?
+    private let pathMonitor = NWPathMonitor()
     private var retryActionAfterTrust: (() -> Void)?
     private var lastReportedResolution: String = "--"
     private let lock = NSLock()
@@ -198,6 +237,28 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         config.httpShouldSetCookies = true
         config.timeoutIntervalForRequest = 20
         urlSession = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+
+        trustedKeys = UserDefaults.standard.dictionary(forKey: Self.trustedKeysStorageKey) as? [String: String] ?? [:]
+        knownAddresses = UserDefaults.standard.stringArray(forKey: Self.addressesStorageKey) ?? []
+
+        uploads = UploadQueue(directory: UploadQueue.defaultDirectory(), urlSession: urlSession)
+        uploads.destination = { [weak self] item in self?.uploadDestination(for: item) ?? .hold(nil) }
+        uploads.onUploaded = { [weak self] item in
+            guard let self else { return }
+            let left = self.uploads.items.count
+            self.statusMessage = left == 0 ? "Saved on Mac: \(item.shotId)" : "Saved on Mac: \(item.shotId) · \(left) waiting"
+        }
+        pendingCountObserver = uploads.$items.map(\.count).removeDuplicates().dropFirst()
+            .sink { [weak self] count in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.sendStatus(resolution: self.lastReportedResolution)
+                    if count == 0 { self.endBackgroundTask() }
+                }
+            }
+
+        pathMonitor.pathUpdateHandler = { [weak self] _ in self?.networkChanged() }
+        pathMonitor.start(queue: .main)
     }
 
     /// Strict HTTPS-only base URL validator (blocks cleartext `http://` / `ws://` and credentials in URL).
@@ -242,10 +303,13 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         guard let pending = pendingCertTrust else { return }
         lock.lock()
         trustedLocalCerts[pending.host.lowercased()] = pending.sha256.lowercased()
+        trustedKeys[pending.host.lowercased()] = pending.publicKeySHA256
+        let keys = trustedKeys
         let snapshot = trustedLocalCerts
         lock.unlock()
 
         UserDefaults.standard.set(snapshot, forKey: Self.trustedCertsStorageKey)
+        UserDefaults.standard.set(keys, forKey: Self.trustedKeysStorageKey)
         pendingCertTrust = nil
         statusMessage = "Trusted \(pending.host) · Reconnecting…"
 
@@ -257,15 +321,58 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     func rejectPendingCertificate() {
         pendingCertTrust = nil
         retryActionAfterTrust = nil
+        disconnect()
         statusMessage = "Certificate rejected"
     }
 
     func revokeTrustedCertificate(forHost host: String) {
         lock.lock()
-        trustedLocalCerts.removeValue(forKey: host.lowercased())
+        // The same Mac may be trusted under several addresses: forget all of them.
+        let key = trustedKeys[host.lowercased()]
+        let hosts = trustedKeys.filter { $0.value == key }.map(\.key) + [host.lowercased()]
+        for name in hosts {
+            trustedLocalCerts.removeValue(forKey: name)
+            trustedKeys.removeValue(forKey: name)
+        }
         let snapshot = trustedLocalCerts
+        let keys = trustedKeys
         lock.unlock()
         UserDefaults.standard.set(snapshot, forKey: Self.trustedCertsStorageKey)
+        UserDefaults.standard.set(keys, forKey: Self.trustedKeysStorageKey)
+    }
+
+    /// True when the user already approved this Studio's key, under this address or another one.
+    /// Certificates approved by older app versions are matched by fingerprint and upgraded to the key.
+    private func isApproved(host: String, certSHA256: String, keySHA256: String) -> Bool {
+        let name = host.lowercased()
+        lock.lock()
+        defer { lock.unlock() }
+        guard trustedLocalCerts[name] == certSHA256 || trustedKeys.values.contains(keySHA256) else { return false }
+        if trustedLocalCerts[name] != certSHA256 || trustedKeys[name] != keySHA256 {
+            trustedKeys[name] = keySHA256
+            UserDefaults.standard.set(trustedKeys, forKey: Self.trustedKeysStorageKey)
+            var certs = trustedLocalCerts
+            certs[name] = certSHA256
+            UserDefaults.standard.set(certs, forKey: Self.trustedCertsStorageKey)
+            DispatchQueue.main.async {
+                self.lock.lock()
+                self.trustedLocalCerts[name] = certSHA256
+                self.lock.unlock()
+            }
+        }
+        return true
+    }
+
+    private func recordSeenKey(_ key: String, host: String) {
+        lock.lock()
+        seenKeys[host.lowercased()] = key
+        lock.unlock()
+    }
+
+    private func seenKey(host: String) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return seenKeys[host.lowercased()] ?? ""
     }
 
     private func lookupTrustedFingerprint(forHost host: String) -> String? {
@@ -287,6 +394,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             return
         }
 
+        allowTrustPrompt(for: base)
         retryActionAfterTrust = { [weak self] in
             self?.fetchSessions(completion: completion)
         }
@@ -363,154 +471,353 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         }
     }
 
+    private enum AuthResult {
+        case ok
+        case denied(String)
+        case unreachable(String)
+    }
+
     private func authenticateIfNeeded(base: String, completion: @escaping (Bool, String?) -> Void) {
-        guard base.lowercased().hasPrefix("https://"),
-              let configURL = URL(string: "\(base)/api/config/public") else {
-            completion(false, "HTTPS Studio URL required")
+        DispatchQueue.main.async { self.isAuthenticating = true }
+        let finish: (Bool, String?) -> Void = { ok, message in
+            DispatchQueue.main.async { self.isAuthenticating = false }
+            completion(ok, message)
+        }
+        probe(base: base) { [weak self] needsAuth, error in
+            guard let self else { return }
+            guard let needsAuth else {
+                finish(false, "Studio unreachable: \(error ?? "no answer")")
+                return
+            }
+            self.authenticate(base: base, needsAuth: needsAuth) { result in
+                switch result {
+                case .ok: finish(true, nil)
+                case .denied(let message), .unreachable(let message): finish(false, message)
+                }
+            }
+        }
+    }
+
+    /// Check that Studio answers at this address. Passes nil if it does not, else whether it needs a token.
+    private func probe(base: String, completion: @escaping (Bool?, String?) -> Void) {
+        guard base.lowercased().hasPrefix("https://"), let url = URL(string: "\(base)/api/config/public") else {
+            completion(nil, "HTTPS Studio URL required")
             return
         }
-        DispatchQueue.main.async {
-            self.isAuthenticating = true
-        }
-
-        urlSession.dataTask(with: configURL) { [weak self] data, _, err in
-            guard let self = self else { return }
-            if let err = err {
-                DispatchQueue.main.async { self.isAuthenticating = false }
-                completion(false, "Studio unreachable: \(err.localizedDescription)")
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 5
+        urlSession.dataTask(with: request) { [weak self] data, _, error in
+            guard let data, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  obj["project_name"] != nil else {
+                completion(nil, error?.localizedDescription)
                 return
             }
-
-            var needsAuth = false
-            if let data = data,
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let reqAuth = obj["auth_required"] as? Bool {
-                needsAuth = reqAuth
-            }
-            DispatchQueue.main.async {
-                self.authRequired = needsAuth
-            }
-
-            let trimmedToken = self.apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !needsAuth && trimmedToken.isEmpty {
-                DispatchQueue.main.async { self.isAuthenticating = false }
-                completion(true, nil)
-                return
-            }
-
-            if needsAuth && trimmedToken.isEmpty {
-                DispatchQueue.main.async { self.isAuthenticating = false }
-                completion(false, "Enter Studio API Token")
-                return
-            }
-
-            guard let authURL = URL(string: "\(base)/api/auth/session") else {
-                DispatchQueue.main.async { self.isAuthenticating = false }
-                completion(false, "Invalid auth URL")
-                return
-            }
-
-            var authReq = URLRequest(url: authURL)
-            authReq.httpMethod = "POST"
-            authReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            authReq.httpBody = try? JSONSerialization.data(withJSONObject: ["token": trimmedToken])
-
-            self.urlSession.dataTask(with: authReq) { _, authResp, authErr in
-                DispatchQueue.main.async { self.isAuthenticating = false }
-                if let authErr = authErr {
-                    completion(false, "Auth error: \(authErr.localizedDescription)")
-                    return
-                }
-                if let http = authResp as? HTTPURLResponse, http.statusCode == 200 {
-                    completion(true, nil)
-                } else {
-                    completion(false, "Invalid API Token (401)")
-                }
-            }.resume()
+            let needsAuth = obj["auth_required"] as? Bool ?? false
+            DispatchQueue.main.async { self?.authRequired = needsAuth }
+            completion(needsAuth, nil)
         }.resume()
     }
 
-    // MARK: - WebSocket Hub Sync
+    private func authenticate(base: String, needsAuth: Bool, completion: @escaping (AuthResult) -> Void) {
+        let token = apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty else {
+            completion(needsAuth ? .denied("Enter Studio API Token") : .ok)
+            return
+        }
+        guard let url = URL(string: "\(base)/api/auth/session") else {
+            completion(.denied("Invalid auth URL"))
+            return
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: ["token": token])
+        urlSession.dataTask(with: request) { _, response, error in
+            switch (response as? HTTPURLResponse)?.statusCode {
+            case 200: completion(.ok)
+            case 401, 403: completion(.denied("Invalid API Token"))
+            default: completion(.unreachable("Auth error: \(error?.localizedDescription ?? "Studio had a problem")"))
+            }
+        }.resume()
+    }
 
+    // MARK: - Connection (main thread)
+
+    private func allowTrustPrompt(for base: String) {
+        lock.lock()
+        promptHost = URLComponents(string: base)?.host?.lowercased() ?? ""
+        lock.unlock()
+    }
+
+    /// Reconnect to the last Studio when the app opens, unless the user disconnected on purpose.
+    func connectOnLaunch(resolution: String) {
+        let allowed = UserDefaults.standard.object(forKey: Self.autoConnectStorageKey) as? Bool ?? true
+        guard allowed, !wantsConnection, Self.encodedSessionPathSegment(sessionId) != nil else { return }
+        connectToHub(resolution: resolution)
+    }
+
+    /// Connect and stay connected: dropped connections are retried until `disconnect()`.
     func connectToHub(resolution: String? = nil) {
         if let res = resolution {
             lastReportedResolution = res
         }
         guard let base = validatedHTTPSBaseURL() else {
-            DispatchQueue.main.async {
-                self.statusMessage = "HTTPS Studio URL required (https://…)"
-            }
+            statusMessage = "HTTPS Studio URL required (https://…)"
             return
         }
-        guard let encodedSession = Self.encodedSessionPathSegment(sessionId) else {
-            DispatchQueue.main.async {
-                self.statusMessage = "Select or enter a valid Session ID"
-            }
+        guard Self.encodedSessionPathSegment(sessionId) != nil else {
+            statusMessage = "Select or enter a valid Session ID"
             return
         }
-
+        if !knownAddresses.contains(base) {
+            // A Studio we have not met at this address: don't mix it up with another Mac's addresses.
+            setKnownAddresses([])
+        }
         retryActionAfterTrust = { [weak self] in
             self?.connectToHub(resolution: self?.lastReportedResolution)
         }
+        allowTrustPrompt(for: base)
+        wantsConnection = true
+        UserDefaults.standard.set(true, forKey: Self.autoConnectStorageKey)
+        failedAttempts = 0
+        statusMessage = "Connecting to Studio…"
+        startAttempt()
+    }
 
-        disconnect(updateStatus: false)
-        DispatchQueue.main.async {
-            self.statusMessage = "Connecting to Studio…"
-        }
+    func disconnect() {
+        wantsConnection = false
+        UserDefaults.standard.set(false, forKey: Self.autoConnectStorageKey)
+        closeSocket()
+        statusMessage = "Disconnected"
+    }
 
-        authenticateIfNeeded(base: base) { [weak self] authOk, authErr in
-            guard let self = self else { return }
-            guard authOk else {
-                DispatchQueue.main.async {
-                    self.isConnected = false
-                    if self.pendingCertTrust == nil {
-                        self.statusMessage = authErr ?? "Auth failed"
-                    }
-                }
-                return
-            }
-
-            // Strictly wss:// (never cleartext ws://)
-            let wsBase = "wss://" + base.dropFirst("https://".count)
-            let devName = UIDevice.current.name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "iPhone"
-            guard let url = URL(string: "\(wsBase)/ws/\(encodedSession)?role=single&device_name=\(devName)") else {
-                DispatchQueue.main.async { self.statusMessage = "Invalid WebSocket URL" }
-                return
-            }
-
-            var request = URLRequest(url: url)
-            self.applyAuthHeader(&request)
-            self.wsTask = self.urlSession.webSocketTask(with: request)
-            self.wsTask?.resume()
-
-            DispatchQueue.main.async {
-                self.isConnected = true
-                self.statusMessage = "Connected · Syncing clock…"
-            }
-
-            self.receiveLoop()
-            self.runClockSyncBurst()
-            self.sendStatus(resolution: self.lastReportedResolution)
+    /// The app came back on screen. iOS closes connections while an app is suspended.
+    func appBecameActive() {
+        endBackgroundTask()
+        guard wantsConnection else { return }
+        if isConnected {
+            verifyConnection()
+        } else {
+            failedAttempts = 0
+            startAttempt()
         }
     }
 
-    func disconnect(updateStatus: Bool = true) {
+    /// Ask iOS for a little more time to finish sending. Anything left is sent when the app is next opened.
+    func appEnteredBackground() {
+        guard uploads.waitingCount > 0, backgroundTask == .invalid else { return }
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Send photos to Studio") { [weak self] in
+            self?.endBackgroundTask()
+        }
+    }
+
+    private func endBackgroundTask() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
+    }
+
+    private func networkChanged() {
+        guard wantsConnection else { return }
+        if isConnected {
+            verifyConnection()
+        } else if failedAttempts > 0 {
+            startAttempt()
+        }
+    }
+
+    /// Check a connection that may have died silently, e.g. because the USB-C cable was unplugged.
+    private func verifyConnection() {
+        let task = wsTask
+        let askedAt = Date()
+        sendPing()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            guard let self, self.wsTask === task, self.isConnected, self.lastMessageAt < askedAt else { return }
+            self.connectionLost()
+        }
+    }
+
+    private func closeSocket() {
+        connectionAttempt += 1
+        reconnectWork?.cancel()
+        heartbeat?.invalidate()
         wsTask?.cancel(with: .goingAway, reason: nil)
         wsTask = nil
-        if updateStatus {
-            DispatchQueue.main.async {
-                self.isConnected = false
-                self.statusMessage = "Disconnected"
+        isConnected = false
+        liveViewEnabled = false
+        liveFrameInFlight = false
+    }
+
+    private func connectionLost() {
+        closeSocket()
+        guard wantsConnection, pendingCertTrust == nil else { return }
+        let delay = Self.reconnectDelays[min(failedAttempts, Self.reconnectDelays.count - 1)]
+        failedAttempts += 1
+        let waiting = uploads.waitingCount
+        statusMessage = waiting == 0
+            ? "Reconnecting to Studio…"
+            : "Reconnecting… \(waiting) photo\(waiting == 1 ? "" : "s") safe on this iPhone"
+        let retry = DispatchWorkItem { [weak self] in self?.startAttempt() }
+        reconnectWork = retry
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: retry)
+    }
+
+    /// Stop trying: retrying cannot help until the user changes something.
+    private func stopConnecting(_ message: String) {
+        closeSocket()
+        wantsConnection = false
+        statusMessage = message
+    }
+
+    private func startAttempt() {
+        closeSocket()
+        guard wantsConnection, pendingCertTrust == nil, let primary = validatedHTTPSBaseURL() else { return }
+        let attempt = connectionAttempt
+        var bases = [primary]
+        bases += knownAddresses.filter { $0 != primary }
+
+        // Try every known address at once (Wi-Fi, USB-C, .local) and use the first that answers.
+        var remaining = bases.count
+        var settled = false
+        for base in bases {
+            probe(base: base) { [weak self] needsAuth, _ in
+                DispatchQueue.main.async {
+                    guard let self, self.connectionAttempt == attempt, !settled else { return }
+                    remaining -= 1
+                    if let needsAuth {
+                        settled = true
+                        self.openSession(base: base, needsAuth: needsAuth, attempt: attempt)
+                    } else if remaining == 0 {
+                        self.connectionLost()
+                    }
+                }
             }
         }
     }
+
+    private func openSession(base: String, needsAuth: Bool, attempt: Int) {
+        authenticate(base: base, needsAuth: needsAuth) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self, self.connectionAttempt == attempt else { return }
+                switch result {
+                case .ok: self.checkScanThenOpenSocket(base: base, attempt: attempt)
+                case .denied(let message): self.stopConnecting(message)
+                case .unreachable: self.connectionLost()
+                }
+            }
+        }
+    }
+
+    /// Make sure the scan still exists, so a deleted one is explained instead of retried forever.
+    private func checkScanThenOpenSocket(base: String, attempt: Int) {
+        guard let session = Self.encodedSessionPathSegment(sessionId),
+              let url = URL(string: "\(base)/api/sessions/\(session)") else { return }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 8
+        applyAuthHeader(&request)
+        urlSession.dataTask(with: request) { [weak self] _, response, _ in
+            DispatchQueue.main.async {
+                guard let self, self.connectionAttempt == attempt else { return }
+                switch (response as? HTTPURLResponse)?.statusCode {
+                case 200: self.openSocket(base: base, session: session)
+                case 404: self.stopConnecting("This scan was deleted in Studio. Scan the new QR code.")
+                default: self.connectionLost()
+                }
+            }
+        }.resume()
+    }
+
+    private func openSocket(base: String, session: String) {
+        // Strictly wss:// (never cleartext ws://)
+        let devName = UIDevice.current.name.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "iPhone"
+        let wsBase = "wss://" + base.dropFirst("https://".count)
+        guard let url = URL(string: "\(wsBase)/ws/\(session)?role=single&device_name=\(devName)") else {
+            stopConnecting("Invalid WebSocket URL")
+            return
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 8
+        applyAuthHeader(&request)
+        let task = urlSession.webSocketTask(with: request)
+        wsTask = task
+        activeBase = base
+        task.resume()
+        receive(on: task)
+    }
+
+    /// Called only once the connection is really open.
+    fileprivate func socketOpened(_ task: URLSessionWebSocketTask) {
+        guard task === wsTask else { return }
+        isConnected = true
+        failedAttempts = 0
+        lastMessageAt = Date()
+        announcedClockSync = false
+        studioSupportsLiveView = false
+        studioScanName = nil
+        statusMessage = "Connected · Syncing clock…"
+        sendJSON(["type": "hello", "supports_live_view": true])
+        sendStatus(resolution: lastReportedResolution)
+        runClockSyncBurst()
+        uploads.resume(restart: true)
+
+        let timer = Timer(timeInterval: 3, repeats: true) { [weak self] _ in
+            guard let self, self.isConnected else { return }
+            if Date().timeIntervalSince(self.lastMessageAt) > 10 {
+                self.connectionLost()
+            } else {
+                self.sendPing()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        heartbeat = timer
+    }
+
+    private func sendPing() {
+        sendJSON(["type": "clock_ping", "t0": Date().timeIntervalSince1970 * 1000.0])
+    }
+
+    private func setKnownAddresses(_ addresses: [String]) {
+        knownAddresses = addresses
+        UserDefaults.standard.set(addresses, forKey: Self.addressesStorageKey)
+    }
+
+    /// Studio told us every address it can be reached on. Keep only valid local HTTPS ones.
+    private func learnAddresses(_ raw: [String]) {
+        let valid = raw.prefix(8).compactMap { PairingPayload.parse($0)?.hubBaseURL }
+        // Keep earlier addresses too: the USB-C one is needed again when the cable goes back in.
+        let others = [validatedHTTPSBaseURL(), activeBase].compactMap { $0 } + knownAddresses
+        var merged: [String] = []
+        for address in valid + others where !merged.contains(address) {
+            merged.append(address)
+        }
+        setKnownAddresses(Array(merged.prefix(8)))
+    }
+
+    // MARK: - Live View
+
+    /// Send a small preview picture. Skipped while the previous one is still being sent, so it never builds up a delay.
+    func sendLiveFrame(_ jpeg: Data) {
+        guard isConnected, liveViewEnabled, !liveFrameInFlight, let task = wsTask else { return }
+        liveFrameInFlight = true
+        task.send(.data(jpeg)) { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self, self.wsTask === task else { return }
+                self.liveFrameInFlight = false
+            }
+        }
+    }
+
+    func setLiveView(enabled: Bool) {
+        sendJSON(["type": "set_live_view", "enabled": enabled])
+    }
+
+    // MARK: - Clock Sync & Status
 
     func runClockSyncBurst() {
         syncSamples.removeAll()
         for i in 0..<8 {
-            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(i * 80)) { [weak self] in
-                let nowMs = Date().timeIntervalSince1970 * 1000.0
-                self?.sendJSON(["type": "clock_ping", "t0": nowMs])
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(i * 80)) { [weak self] in
+                self?.sendPing()
             }
         }
     }
@@ -529,163 +836,108 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             "clock_offset_ms": round(clockOffsetMs * 10) / 10,
             "resolution": resolution,
             "ready": true,
+            "pending_uploads": uploads.waitingCount,
         ])
     }
 
     // MARK: - Uploads (48MP HEIF + LiDAR Depth + Motion Telemetry)
 
-    func uploadCapture(
-        payload: CapturedPhotoPayload,
-        shotId: String,
-        skewMs: Double
-    ) {
-        uploadCapture(
-            imageData: payload.imageData,
-            fileExtension: payload.fileExtension,
+    /// Save a photo on this iPhone, then send it to the Mac as soon as it can be reached.
+    func uploadCapture(payload: CapturedPhotoPayload, shotId: String, skewMs: Double) {
+        var fields = [
+            "camera_role": "single",
+            "pair_id": shotId,
+            "device_name": "\(UIDevice.current.name) (Native)",
+            "capture_skew_ms": String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), skewMs),
+        ]
+        fields["motion_meta"] = payload.motionMeta
+        fields["camera_meta"] = payload.cameraMeta
+        var files = [UploadAttachment(
+            field: "file",
+            filename: "\(shotId).\(payload.fileExtension)",
             mimeType: payload.mimeType,
-            depthBin: payload.depthBin,
-            depthMeta: payload.depthMeta,
-            motionMeta: payload.motionMeta,
-            cameraMeta: payload.cameraMeta,
-            shotId: shotId,
-            skewMs: skewMs
-        )
-    }
-
-    func uploadCapture(
-        imageData: Data,
-        fileExtension: String = "heic",
-        mimeType: String = "image/heic",
-        depthBin: Data?,
-        depthMeta: String?,
-        motionMeta: String? = nil,
-        cameraMeta: String? = nil,
-        shotId: String,
-        skewMs: Double
-    ) {
-        guard let base = validatedHTTPSBaseURL(),
-              let encodedSession = Self.encodedSessionPathSegment(sessionId),
-              let url = URL(string: "\(base)/api/sessions/\(encodedSession)/upload") else {
-            DispatchQueue.main.async {
-                self.statusMessage = "Upload blocked: valid HTTPS URL & Session ID required"
-            }
-            return
+            data: payload.imageData
+        )]
+        if let depthBin = payload.depthBin, let depthMeta = payload.depthMeta {
+            fields["depth_meta"] = depthMeta
+            files.append(UploadAttachment(
+                field: "depth_file",
+                filename: "\(shotId)_depth.bin",
+                mimeType: "application/octet-stream",
+                data: depthBin
+            ))
         }
-
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        applyAuthHeader(&req)
-
-        let boundary = "OrbitScan-\(UUID().uuidString)"
-        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-
-        var body = Data()
-        func appendField(_ name: String, _ value: String) {
-            body.append("--\(boundary)\r\n".data(using: .utf8)!)
-            body.append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".data(using: .utf8)!)
-            body.append("\(value)\r\n".data(using: .utf8)!)
-        }
-        func appendFile(_ name: String, filename: String, mime: String, data: Data) {
-            body.append("--\(boundary)\r\n".data(using: .utf8)!)
-            body.append("Content-Disposition: form-data; name=\"\(name)\"; filename=\"\(filename)\"\r\n".data(using: .utf8)!)
-            body.append("Content-Type: \(mime)\r\n\r\n".data(using: .utf8)!)
-            body.append(data)
-            body.append("\r\n".data(using: .utf8)!)
-        }
-
-        appendField("camera_role", "single")
-        appendField("pair_id", shotId)
-        appendField("device_name", "\(UIDevice.current.name) (Native)")
-        appendField("capture_skew_ms", String(format: "%.2f", skewMs))
-        if let mMeta = motionMeta {
-            appendField("motion_meta", mMeta)
-        }
-        if let cMeta = cameraMeta {
-            appendField("camera_meta", cMeta)
-        }
-        appendFile("file", filename: "\(shotId).\(fileExtension)", mime: mimeType, data: imageData)
-        if let dBin = depthBin, let dMeta = depthMeta {
-            appendField("depth_meta", dMeta)
-            appendFile("depth_file", filename: "\(shotId)_depth.bin", mime: "application/octet-stream", data: dBin)
-        }
-        body.append("--\(boundary)--\r\n".data(using: .utf8)!)
-        req.httpBody = body
-
-        DispatchQueue.main.async {
-            self.statusMessage = "Uploading \(shotId)…"
-        }
-
-        urlSession.dataTask(with: req) { [weak self] _, resp, err in
-            guard let self = self else { return }
-            DispatchQueue.main.async {
-                if let err = err {
-                    self.statusMessage = "Upload error: \(err.localizedDescription)"
-                } else if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
-                    self.shotsUploaded += 1
-                    self.statusMessage = "Uploaded \(shotId) (\(self.shotsUploaded) total)"
-                } else if let http = resp as? HTTPURLResponse {
-                    self.statusMessage = "Upload HTTP \(http.statusCode)"
-                }
-            }
-        }.resume()
+        save(kind: .photo, shotId: shotId, fields: fields, files: files)
     }
 
     func uploadFocusBracket(images: [Data], shotId: String) {
-        guard !images.isEmpty,
-              let base = validatedHTTPSBaseURL(),
-              let encodedSession = Self.encodedSessionPathSegment(sessionId),
-              let url = URL(string: "\(base)/api/sessions/\(encodedSession)/upload-focus-bracket") else {
-            return
+        let fields = [
+            "camera_role": "single",
+            "pair_id": shotId,
+            "device_name": "\(UIDevice.current.name) (48MP Focus Stack)",
+            "align": "true",
+        ]
+        let files = images.enumerated().map { index, data in
+            UploadAttachment(
+                field: "files",
+                filename: "\(shotId)_plane_\(index).heic",
+                mimeType: "image/heic",
+                data: data
+            )
         }
+        save(kind: .focusStack, shotId: shotId, fields: fields, files: files)
+    }
 
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        applyAuthHeader(&req)
-
-        let boundary = "OrbitScanBracket-\(UUID().uuidString)"
-        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-
-        var body = Data()
-        func appendField(_ name: String, _ value: String) {
-            body.append("--\(boundary)\r\n".data(using: .utf8)!)
-            body.append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".data(using: .utf8)!)
-            body.append("\(value)\r\n".data(using: .utf8)!)
-        }
-        func appendFile(_ name: String, filename: String, mime: String, data: Data) {
-            body.append("--\(boundary)\r\n".data(using: .utf8)!)
-            body.append("Content-Disposition: form-data; name=\"\(name)\"; filename=\"\(filename)\"\r\n".data(using: .utf8)!)
-            body.append("Content-Type: \(mime)\r\n\r\n".data(using: .utf8)!)
-            body.append(data)
-            body.append("\r\n".data(using: .utf8)!)
-        }
-
-        appendField("camera_role", "single")
-        appendField("pair_id", shotId)
-        appendField("device_name", "\(UIDevice.current.name) (48MP Focus Stack)")
-        appendField("align", "true")
-        for (idx, imgData) in images.enumerated() {
-            appendFile("files", filename: "\(shotId)_plane_\(idx).heic", mime: "image/heic", data: imgData)
-        }
-        body.append("--\(boundary)--\r\n".data(using: .utf8)!)
-        req.httpBody = body
-
+    private func save(kind: PendingUpload.Kind, shotId: String, fields: [String: String], files: [UploadAttachment]) {
         DispatchQueue.main.async {
-            self.statusMessage = "Stacking \(images.count)× 48MP planes on Mac…"
-        }
-
-        urlSession.dataTask(with: req) { [weak self] _, resp, err in
-            guard let self = self else { return }
-            DispatchQueue.main.async {
-                if let err = err {
-                    self.statusMessage = "Stack upload error: \(err.localizedDescription)"
-                } else if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
-                    self.shotsUploaded += 1
-                    self.statusMessage = "Focus-Stacked \(shotId) (\(self.shotsUploaded) total)"
-                } else if let http = resp as? HTTPURLResponse {
-                    self.statusMessage = "Stack upload HTTP \(http.statusCode)"
+            let host = self.currentStudioHost
+            self.uploads.add(
+                kind: kind,
+                shotId: shotId,
+                sessionId: self.sessionId,
+                studioKey: self.seenKey(host: host),
+                studioHost: host,
+                fields: fields,
+                attachments: files
+            ) { error in
+                if let error {
+                    self.captureProblem = "This photo was not saved. Free up some iPhone storage, then take it again.\n\n\(error.localizedDescription)"
+                } else if self.isConnected {
+                    self.statusMessage = "Sending \(shotId)…"
+                } else {
+                    self.statusMessage = "\(shotId) is safe on this iPhone. It will send when Studio is back."
                 }
             }
-        }.resume()
+        }
+    }
+
+    private var currentStudioHost: String {
+        URLComponents(string: activeBase ?? hubBaseURL)?.host?.lowercased() ?? ""
+    }
+
+    /// Send refused photos to the scan that is open now.
+    func sendBlockedToCurrentScan() {
+        let host = currentStudioHost
+        uploads.retryBlocked(sessionId: sessionId, studioKey: seenKey(host: host), studioHost: host)
+    }
+
+    /// Called on the upload queue's thread.
+    private func uploadDestination(for item: PendingUpload) -> UploadQueue.Destination {
+        DispatchQueue.main.sync {
+            guard isConnected, let base = activeBase else { return .hold("Waiting for Studio") }
+            let host = currentStudioHost
+            let key = seenKey(host: host)
+            let sameMac = item.studioHost == host || item.studioKey.isEmpty || key.isEmpty || item.studioKey == key
+            guard sameMac else { return .hold("Taken for a different Mac") }
+            let endpoint = item.kind == .photo ? "upload" : "upload-focus-bracket"
+            guard let session = Self.encodedSessionPathSegment(item.sessionId),
+                  let url = URL(string: "\(base)/api/sessions/\(session)/\(endpoint)") else {
+                return .hold("Saved scan is not valid")
+            }
+            var request = URLRequest(url: url)
+            applyAuthHeader(&request)
+            return .send(request)
+        }
     }
 
     // MARK: - Private WS & Helpers
@@ -707,22 +959,21 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         wsTask?.send(.string(text)) { _ in }
     }
 
-    private func receiveLoop() {
-        wsTask?.receive { [weak self] result in
-            guard let self = self else { return }
+    private func receive(on task: URLSessionWebSocketTask) {
+        task.receive { [weak self] result in
+            guard let self else { return }
             switch result {
-            case .success(.string(let text)):
-                self.handleMessage(text)
-                self.receiveLoop()
+            case .success(let message):
+                DispatchQueue.main.async {
+                    if self.wsTask === task { self.lastMessageAt = Date() }
+                }
+                if case .string(let text) = message { self.handleMessage(text) }
+                self.receive(on: task)
             case .failure:
                 DispatchQueue.main.async {
-                    self.isConnected = false
-                    if self.pendingCertTrust == nil {
-                        self.statusMessage = "Disconnected"
-                    }
+                    guard self.wsTask === task else { return }
+                    self.connectionLost()
                 }
-            default:
-                self.receiveLoop()
             }
         }
     }
@@ -738,16 +989,20 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             let t1 = Date().timeIntervalSince1970 * 1000.0
             let rtt = t1 - t0
             let offset = serverMs - (t1 - rtt / 2.0)
-            syncSamples.append((rtt, offset))
-            if syncSamples.count >= 4 {
-                let best = syncSamples.sorted { $0.rtt < $1.rtt }.prefix(4)
-                let avgRtt = best.map(\.rtt).reduce(0, +) / Double(best.count)
-                let avgOff = best.map(\.offset).reduce(0, +) / Double(best.count)
-                DispatchQueue.main.async {
-                    self.rttMs = avgRtt
-                    self.clockOffsetMs = avgOff
-                    self.statusMessage = String(format: "Synced · RTT %.1f ms", avgRtt)
-                }
+            DispatchQueue.main.async {
+                self.addClockSample(rtt: rtt, offset: offset)
+            }
+        } else if type == "studio_hello" || type == "studio_addresses" {
+            DispatchQueue.main.async {
+                self.learnAddresses(msg["addresses"] as? [String] ?? [])
+                guard type == "studio_hello" else { return }
+                self.studioSupportsLiveView = true
+                self.studioScanName = msg["session_name"] as? String
+                self.sessionFrameCount = msg["frame_count"] as? Int ?? 0
+            }
+        } else if type == "set_live_view", let enabled = msg["enabled"] as? Bool {
+            DispatchQueue.main.async {
+                self.liveViewEnabled = enabled && self.isConnected
             }
         } else if type == "fire_shutter",
                   let shotId = msg["pair_id"] as? String,
@@ -767,6 +1022,24 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             DispatchQueue.main.async {
                 self.sessionFrameCount = frameCount
             }
+        } else if type == "session_updated", let frames = (msg["session"] as? [String: Any])?["frames"] as? [Any] {
+            DispatchQueue.main.async {
+                self.sessionFrameCount = frames.count
+            }
+        }
+    }
+
+    private func addClockSample(rtt: Double, offset: Double) {
+        syncSamples.append((rtt, offset))
+        if syncSamples.count > 16 { syncSamples.removeFirst() }
+        guard syncSamples.count >= 4 else { return }
+        let best = syncSamples.sorted { $0.rtt < $1.rtt }.prefix(4)
+        rttMs = best.map(\.rtt).reduce(0, +) / Double(best.count)
+        clockOffsetMs = best.map(\.offset).reduce(0, +) / Double(best.count)
+        if !announcedClockSync {
+            announcedClockSync = true
+            statusMessage = studioScanName.map { "Connected to \($0)" } ?? "Connected to Studio"
+            sendStatus(resolution: lastReportedResolution)
         }
     }
 
@@ -856,25 +1129,36 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         raw.lowercased().filter { ("0"..."9").contains($0) || ("a"..."f").contains($0) }
     }
 
-    private static func leafCertificateDetails(trust: SecTrust) -> (sha256: String, commonName: String)? {
+    private static func leafCertificateDetails(trust: SecTrust) -> (sha256: String, keySHA256: String, commonName: String)? {
         guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
-              let leaf = chain.first else {
+              let leaf = chain.first,
+              let key = SecCertificateCopyKey(leaf),
+              let keyData = SecKeyCopyExternalRepresentation(key, nil) as Data? else {
             return nil
         }
+        let keyHex = SHA256.hash(data: keyData).map { String(format: "%02x", $0) }.joined()
         let der = SecCertificateCopyData(leaf) as Data
         let digest = SHA256.hash(data: der)
         let hex = digest.map { String(format: "%02x", $0) }.joined()
         let summary = (SecCertificateCopySubjectSummary(leaf) as String?) ?? "OrbitScan Studio Local Certificate"
-        return (hex, summary)
+        return (hex, keyHex, summary)
     }
 }
 
-extension OrbitSyncManager: URLSessionDelegate {
+extension OrbitSyncManager: URLSessionWebSocketDelegate {
+    func urlSession(
+        _ session: URLSession,
+        webSocketTask: URLSessionWebSocketTask,
+        didOpenWithProtocol protocol: String?
+    ) {
+        DispatchQueue.main.async { self.socketOpened(webSocketTask) }
+    }
+
     /// Strict local-network TLS trust:
     /// 1. If the user configured an explicit SHA-256 leaf pin, enforce exact match.
     /// 2. If the certificate chains to a system-trusted CA, allow standard verification.
-    /// 3. For self-signed certificates on verified local LAN / `.local` hosts only, check user-approved TOFU pin;
-    ///    if unseen or changed, cancel and prompt the user with exact SHA-256 fingerprint(s).
+    /// 3. For self-signed certificates on verified local LAN / `.local` hosts only, accept a Studio whose public key
+    ///    (or exact certificate) the user approved; otherwise cancel and prompt with exact SHA-256 fingerprint(s).
     /// 4. Never accept untrusted certificates for public/non-LAN hosts.
     func urlSession(
         _ session: URLSession,
@@ -893,7 +1177,8 @@ extension OrbitSyncManager: URLSessionDelegate {
         // 1. Explicit SHA-256 pin check (thread-safe read)
         let expectedPin = Self.normalizedPin(pinnedCertSHA256)
         if !expectedPin.isEmpty {
-            if let actual = leafDetails?.sha256, actual == expectedPin {
+            if let actual = leafDetails, actual.sha256 == expectedPin {
+                recordSeenKey(actual.keySHA256, host: host)
                 completionHandler(.useCredential, URLCredential(trust: trust))
             } else {
                 DispatchQueue.main.async {
@@ -907,6 +1192,7 @@ extension OrbitSyncManager: URLSessionDelegate {
         // 2. Standard system CA evaluation (e.g., Let's Encrypt or user-installed local CA)
         var evalError: CFError?
         if SecTrustEvaluateWithError(trust, &evalError) {
+            if let key = leafDetails?.keySHA256 { recordSeenKey(key, host: host) }
             completionHandler(.useCredential, URLCredential(trust: trust))
             return
         }
@@ -920,11 +1206,19 @@ extension OrbitSyncManager: URLSessionDelegate {
             return
         }
 
-        let existingPin = lookupTrustedFingerprint(forHost: host)
-        if let approvedPin = existingPin, approvedPin == details.sha256 {
+        if isApproved(host: host, certSHA256: details.sha256, keySHA256: details.keySHA256) {
+            recordSeenKey(details.keySHA256, host: host)
             completionHandler(.useCredential, URLCredential(trust: trust))
             return
         }
+        lock.lock()
+        let mayPrompt = host.lowercased() == promptHost
+        lock.unlock()
+        guard mayPrompt else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+        let existingPin = lookupTrustedFingerprint(forHost: host)
 
         // Not yet trusted or fingerprint changed — cancel this request and prompt the user
         DispatchQueue.main.async {
@@ -932,6 +1226,7 @@ extension OrbitSyncManager: URLSessionDelegate {
                 self.pendingCertTrust = PendingCertificateTrust(
                     host: host,
                     sha256: details.sha256,
+                    publicKeySHA256: details.keySHA256,
                     commonName: details.commonName,
                     previousSha256: existingPin
                 )

@@ -18,13 +18,17 @@ final class StudioStore: ObservableObject {
     @Published private(set) var printerId: String?
     /// Slicers installed on the computer Studio runs on.
     @Published private(set) var studioSlicers: [String] = []
+    @Published private(set) var extensions: [StudioExtension] = []
+    @Published private(set) var pipelines: [Pipeline] = []
+    @Published private(set) var pipelinesLoaded = false
+    @Published private var allRuns: [PipelineRun] = []
     /// What is being done right now, so its button can show it and cannot be pressed twice.
     @Published private(set) var busy: Set<Action> = []
     @Published var problem: String?
     /// Blurry photos are worth knowing about while still standing at the part.
     @Published private(set) var lastPhotoNote: PhotoNote?
 
-    enum Action: Hashable { case open, create, rename, delete, build, rescale, cleanup, cad, share, printer, deletePhoto }
+    enum Action: Hashable { case open, create, rename, delete, build, rescale, cleanup, cad, share, printer, deletePhoto, pipeline }
 
     struct PhotoNote: Equatable {
         let id: String
@@ -64,6 +68,7 @@ final class StudioStore: ObservableObject {
         await loadProjects()
         await loadCad()
         await loadPrinters()
+        await loadRuns()
     }
 
     private func studioSaid(_ type: String, _ message: JSON) {
@@ -78,6 +83,8 @@ final class StudioStore: ObservableObject {
             refreshSoon()
         case "reconstruction_update", "reconstruction_complete", "metrology_updated", "session_updated", "autopilot_dispatched":
             refreshSoon()
+        case "pipelines_triggered":
+            Task { await loadRuns() }
         default: break
         }
     }
@@ -102,6 +109,8 @@ final class StudioStore: ObservableObject {
             guard sync.isConnected, UIApplication.shared.applicationState == .active else { continue }
             if project?.build.status == .running || round % 7 == 0 { await loadProject() }
             if let job = cadJob, job.isActive || (job.status == .waitingForAgent && round % 7 == 0) { await loadCadJob(job.id) }
+            // Studio also starts pipelines by itself, and does not always say so.
+            if round % 7 == 0 || runs.contains(where: \.isActive) { await loadRuns() }
         }
     }
 
@@ -329,6 +338,100 @@ final class StudioStore: ObservableObject {
             let data = try await self.sync.request("POST", "/api/cad-agent/jobs/\(id)/\(what)", body: body, timeout: 60)
             if let job = CadJob(JSON(data: data)["job"]) { self.cadJob = job }
         }
+    }
+
+    // MARK: - Pipelines
+
+    /// Runs of the open project, newest first.
+    var runs: [PipelineRun] { allRuns.filter { $0.projectId == project?.id } }
+
+    func pipeline(_ id: String) -> Pipeline? {
+        // A ready-made one gets an id of its own once Studio has saved it.
+        pipelines.first { $0.id == id } ?? pipelines.first { Pipeline.readyMadeId($0.name) == id }
+    }
+
+    func loadPipelines() async {
+        guard let reply = try? await sync.request("GET", "/api/extensions") else { return }
+        let found = JSON(data: reply)["extensions"].array.compactMap(StudioExtension.init)
+        if extensions != found { extensions = found }
+        await loadRuns()
+    }
+
+    private func loadRuns() async {
+        let id = sync.sessionId
+        guard let segment = OrbitSyncManager.encodedSessionPathSegment(id),
+              let data = try? await sync.request("GET", "/api/pipelines?session_id=\(segment)"), id == sync.sessionId else { return }
+        let reply = JSON(data: data)
+        let saved = reply["pipelines"].array.compactMap(Pipeline.init)
+        let all = saved + ReadyMadePipelines.offered(saved: saved, extensions: extensions)
+        if pipelines != all { pipelines = all }
+        // Pipelines that need an extension can only be judged once those are known.
+        pipelinesLoaded = true
+        show(reply["runs"].array.compactMap { PipelineRun($0) })
+    }
+
+    func loadRun(_ id: String) async {
+        guard let segment = OrbitSyncManager.encodedSessionPathSegment(id),
+              let data = try? await sync.request("GET", "/api/pipelines/runs/\(segment)"),
+              let run = PipelineRun(JSON(data: data)) else { return }
+        show(allRuns.contains { $0.id == id } ? allRuns.map { $0.id == id ? run : $0 } : [run] + allRuns)
+    }
+
+    private func show(_ runs: [PipelineRun]) {
+        guard runs != allRuns else { return }
+        let wasActive = Set(allRuns.filter(\.isActive).map(\.id))
+        let stopped = runs.first { wasActive.contains($0.id) && !$0.isActive }
+        allRuns = runs
+        if let stopped {
+            UINotificationFeedbackGenerator().notificationOccurred(stopped.status == .completed ? .success : .warning)
+        }
+    }
+
+    /// Start a pipeline on the open project. Returns the run to follow.
+    func start(_ pipeline: Pipeline, changes: Pipeline.Changes) async -> String? {
+        var started: String?
+        await run(.pipeline) {
+            guard let project = self.project else { return }
+            var id = pipeline.savedId
+            if id == nil, let body = ReadyMadePipelines.body(named: pipeline.name) {
+                let saved = try await self.sync.request("POST", "/api/pipelines", body: body)
+                id = JSON(data: saved)["pipeline"]["id"].string
+            }
+            guard let segment = id.flatMap(OrbitSyncManager.encodedSessionPathSegment) else { return }
+            // Without `wait`, Studio would answer only when every step is done.
+            let body: [String: Any] = [
+                "session_id": project.id, "wait": false,
+                "fields_by_step": pipeline.fieldsByStep(changes, extensions: self.extensions),
+            ]
+            let reply = try await self.sync.request("POST", "/api/pipelines/\(segment)/run", body: body, timeout: 60)
+            guard let run = PipelineRun(JSON(data: reply)) else { return }
+            self.show([run] + self.allRuns.filter { $0.id != run.id })
+            started = run.id
+        }
+        await loadRuns()
+        return started
+    }
+
+    enum Decision: String { case approve, reject }
+
+    /// Answer a paused step, so the run goes on.
+    func answer(_ run: PipelineRun, _ decision: Decision?, message: String) async -> Bool {
+        let done = await self.run(.pipeline) {
+            guard let segment = OrbitSyncManager.encodedSessionPathSegment(run.id) else { return }
+            var body: [String: Any] = ["wait": false, "reply_message": message.isEmpty ? decision?.rawValue ?? "" : message]
+            if let decision { body["decision"] = decision.rawValue }
+            _ = try await self.sync.request("POST", "/api/pipelines/runs/\(segment)/resume", body: body, timeout: 60)
+            // Studio answers before it goes on. Wait for that, or the same question would show again.
+            for _ in 0..<8 {
+                try await Task.sleep(for: .milliseconds(400))
+                await self.loadRun(run.id)
+                let current = self.allRuns.first { $0.id == run.id }
+                if current?.status != .needsAnswer || current?.updated != run.updated { break }
+            }
+        }
+        // Somebody may have answered on the Mac in the meantime.
+        if !done { await loadRun(run.id) }
+        return done
     }
 
     // MARK: - Printing and sharing

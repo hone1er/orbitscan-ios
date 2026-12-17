@@ -94,6 +94,68 @@ check(setup("ollama", kind: "local", url: "http://127.0.0.1:11434").isLocal, "an
 check(!setup("ollama", kind: "local", url: "http://127.0.0.1.example.com").isLocal, "a similar host name is not local")
 check(setup("external_agent", kind: "agent").problem == nil, "hand-off needs no consent")
 
+// MARK: Pipelines
+let inspector = #"{"id":"dfm-inspector","name":"Inspector","connected":true,"fields":[{"name":"process","type":"select","options":["FDM",{"value":"cnc","label":"CNC"}],"default":"FDM"},{"name":"wall","label":"Wall","type":"number","default":0.8},{"name":"strict","type":"checkbox","default":false},{"name":"notes","type":"textarea"}]}"#
+let quoteStep = #"{"id":"cost-estimator","name":"Quote","connected":false}"#
+let bothOff: [StudioExtension] = [StudioExtension(json(inspector))!, StudioExtension(json(quoteStep))!]
+let bothOn: [StudioExtension] = [bothOff[0], StudioExtension(json(quoteStep.replacingOccurrences(of: "false", with: "true")))!]
+let choices: [ExtensionField.Choice] = [.init(value: "FDM", title: "FDM"), .init(value: "cnc", title: "CNC")]
+let kinds: [ExtensionField.Kind] = [.choice(choices), .number, .toggle, .longText]
+check(bothOff[0].fields.map(\.kind) == kinds, "settings of an extension are read")
+check(bothOff[0].fields[2].standard == .flag(false) && bothOff[0].fields[1].standard == .number(0.8), "a switch is not mistaken for a number")
+
+let pipeline = Pipeline(json("""
+{"id":"p1","name":"Check and quote","trigger":{"type":"manual"},"steps":[
+ {"step_id":"a","extension_id":"dfm-inspector","label":"","include_session_stl":true,"fields":{"wall":1.2}},
+ {"step_id":"b","extension_id":"cost-estimator","include_session_stl":false,"input_mappings":[{"source":"prev.message","target_field":"notes","mode":"field"}]}]}
+"""))!
+check(pipeline.steps[0].title(bothOn) == "Inspector" && pipeline.steps[1].filledIn == ["notes"], "steps are named, and filled-in settings known")
+check(pipeline.steps[0].value(of: bothOn[0].fields[1]) == .number(1.2), "the pipeline's own setting wins")
+let scanSized = project(extra: #""metrology":{"calibrated":true,\#(dims)}"#)
+let scanUnsized = project(extra: #""metrology":{"calibrated":false,\#(dims)}"#)
+let scanBuilding = project(build: "running", extra: #""metrology":{"calibrated":true,\#(dims)}"#)
+check(pipeline.blocker(project: scanSized, extensions: bothOn) == nil, "a finished model can run")
+check(pipeline.blocker(project: scanUnsized, extensions: bothOn)?.contains("real size") == true, "a model without its real size cannot")
+check(pipeline.blocker(project: project(), extensions: bothOn)?.contains("Build") == true, "nor a project without a model")
+check(pipeline.blocker(project: scanBuilding, extensions: bothOn)?.contains("Wait") == true, "nor while a new one is built")
+check(pipeline.blocker(project: scanSized, extensions: bothOff)?.contains("Quote") == true, "a stopped extension is named")
+check(pipeline.blocker(project: scanSized, extensions: [])?.contains("Add") == true, "a missing one too")
+
+let typed: Pipeline.Changes = ["a": ["wall": .text("1,5"), "strict": .flag(true)], "b": [:]]
+check(pipeline.wrongNumber(in: typed, extensions: bothOn) == nil, "a comma is fine in a number")
+check(pipeline.wrongNumber(in: ["a": ["wall": .text("thick")]], extensions: bothOn) == "Wall", "a word is not")
+let sent = pipeline.fieldsByStep(typed, extensions: bothOn)
+check(sent.count == 1 && sent["a"]?["wall"] as? Double == 1.5 && sent["a"]?["strict"] as? Bool == true, "only changes are sent, numbers as numbers")
+
+check(ReadyMadePipelines.all.count == 3, "the ready-made pipelines are valid")
+for ready in ReadyMadePipelines.all {
+    check(ready.savedId == nil && ready.steps.count == 3 && ReadyMadePipelines.body(named: ready.name) != nil, "\(ready.name) can be saved")
+}
+check(ReadyMadePipelines.offered(saved: [], extensions: bothOn).isEmpty, "not offered without its extensions")
+let installed = ["dfm-inspector", "cost-estimator", "bambu-studio"].compactMap { StudioExtension(json("{\"id\":\"\($0)\"}")) }
+let offered = ReadyMadePipelines.offered(saved: [], extensions: installed)
+check(offered.count == 1, "offered once its extensions are there")
+check(ReadyMadePipelines.offered(saved: offered, extensions: installed).isEmpty, "not offered twice")
+
+let runStart = StudioDate.parse("2026-12-17T10:00:00")!
+func pipelineRun(_ status: String, _ rest: String = "", after seconds: TimeInterval = 5, steps: String = "") -> PipelineRun {
+    PipelineRun(json("""
+    {"run_id":"r","session_id":"s","pipeline_name":"P","status":"\(status)","updated_at":"2026-12-17T10:00:00","step_results":[\(steps)]\(rest)}
+    """), now: runStart.addingTimeInterval(seconds))!
+}
+check(pipelineRun("running").isActive, "a run is followed")
+check(pipelineRun("running", after: 3600).status == .interrupted, "a run Studio forgot is not followed for ever")
+check(pipelineRun("waiting_input", after: 3600).status == .needsAnswer, "a question can wait")
+let files = #""inputs_sent":{"artifacts_in_names":["old.stl"]},"artifacts":[{"name":"old.stl","proxy_url":"/api/x/old.stl"},{"name":"../../new.txt","proxy_url":"/api/x/new.txt"},{"name":"nowhere"}]"#
+let steps = #"{"extension_id":"dfm-inspector","label":"dfm-inspector","status":"waiting_input","message":"m","open_questions":["Thin wall. Go on?"],\#(files)},{"extension_id":"q","status":"skipped","message":"Skipped because previous step 'a' ended with status 'failed'"}"#
+let paused = pipelineRun("waiting_input", #","paused_step_index":0"#, steps: steps)
+check(paused.question?.question == "Thin wall. Go on?" && paused.question?.title(bothOn) == "Inspector", "the question is shown")
+check(paused.steps[0].files == [.init(path: "/api/x/new.txt", name: "new.txt")], "only new files, with safe names")
+check(paused.steps[1].message?.contains("'a'") == false, "ids are not shown to users")
+for (name, safe) in [("..", "File"), ("", "File"), ("a/b\\c.txt", "c.txt"), (".hidden", "hidden")] {
+    check(PipelineRun.safeName(name) == safe, "\"\(name)\" is saved as \(safe)")
+}
+
 // MARK: Typed sizes
 check(UserNumber.millimetres("12.5") == 12.5 && UserNumber.millimetres(" 12,5 ") == 12.5, "point and comma both work")
 for bad in ["", "0", "-3", "abc", "1.2.3", "nan", "inf", "99999"] { check(UserNumber.millimetres(bad) == nil, "\"\(bad)\" is refused") }

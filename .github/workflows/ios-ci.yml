@@ -75,7 +75,7 @@ jobs:
 
       - name: Studio model checks (replies, next step, CAD results, 3D files)
         run: |
-          swiftc Sources/StudioModels.swift Sources/STLMesh.swift Tests/StudioModelsCheck/main.swift -o "$RUNNER_TEMP/studio-models-check"
+          swiftc Sources/StudioModels.swift Sources/PipelineModels.swift Sources/STLMesh.swift Tests/StudioModelsCheck/main.swift -o "$RUNNER_TEMP/studio-models-check"
           "$RUNNER_TEMP/studio-models-check"
 
       - name: Validate Info.plist

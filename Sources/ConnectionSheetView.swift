@@ -6,12 +6,7 @@ struct ConnectionSheetView: View {
     @ObservedObject var sync: OrbitSyncManager
     @ObservedObject var discovery: StudioDiscoveryManager
 
-    @Binding var hubURL: String
-    @Binding var certPinSHA256: String
-    @Binding var apiToken: String
-
-    let currentResolution: String
-    let onOpenQRScanner: () -> Void
+    @ObservedObject var link: StudioLink
 
     @Environment(\.dismiss) private var dismiss
 
@@ -23,10 +18,10 @@ struct ConnectionSheetView: View {
                         LabeledContent("Project", value: sync.studioScanName ?? "—")
                         LabeledContent("Delay", value: String(format: "%.0f ms", sync.rttMs))
                     } footer: {
-                        Text("Photos go to the project that is open in Studio on your Mac.")
+                        Text("Photos go to the project that is open. Opening another one, here or on your Mac, changes it on both.")
                     }
 
-                    Section {
+                    if sync.cameraIsOpen { Section {
                         Button {
                             sync.runClockSyncBurst()
                         } label: {
@@ -42,13 +37,13 @@ struct ConnectionSheetView: View {
                         Text("Rig & Shutter Sync")
                     } footer: {
                         Text("A synced shot fires every camera connected to Studio at the same moment.")
-                    }
+                    } }
                 }
 
                 // 1. Quick QR Code Pairing
                 Section {
                     Button {
-                        onOpenQRScanner()
+                        link.sheet = .scanner
                     } label: {
                         HStack(spacing: 12) {
                             Image(systemName: "qrcode.viewfinder")
@@ -90,9 +85,7 @@ struct ConnectionSheetView: View {
                     } else {
                         ForEach(discovery.servers) { server in
                             Button {
-                                hubURL = server.urlString
-                                applyFieldsToSync()
-                                sync.connectToHub(resolution: currentResolution)
+                                link.connect(to: server.urlString)
                             } label: {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 2) {
@@ -104,7 +97,7 @@ struct ConnectionSheetView: View {
                                             .foregroundColor(.secondary)
                                     }
                                     Spacer()
-                                    if hubURL == server.urlString {
+                                    if link.hubURL == server.urlString {
                                         Image(systemName: "checkmark.circle.fill")
                                             .foregroundColor(.cyan)
                                     }
@@ -124,26 +117,19 @@ struct ConnectionSheetView: View {
 
                 // 3. Manual LAN Server
                 Section {
-                    TextField("Hub URL (e.g. https://orbitscan-studio.local:8443)", text: $hubURL)
+                    TextField("Hub URL (e.g. https://orbitscan-studio.local:8443)", text: $link.hubURL)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
 
-                    SecureField(
-                        sync.authRequired ? "API Token (required)" : "API Token (optional)",
-                        text: $apiToken
-                    )
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-
-                    TextField("TLS Leaf SHA-256 Pin (optional)", text: $certPinSHA256)
+                    TextField("TLS Leaf SHA-256 Pin (optional)", text: $link.certPin)
                         .font(.system(.footnote, design: .monospaced))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 } header: {
                     Text("Manual Connection")
                 } footer: {
-                    Text("Self-signed local LAN certificates require one-time SHA-256 fingerprint confirmation unless explicitly pinned.")
+                    Text("The first connection asks you to confirm the Mac's certificate. If Studio is protected by an API token, the app asks for it next.")
                 }
 
                 // 4. Persisted TOFU LAN TLS Certificates
@@ -175,9 +161,7 @@ struct ConnectionSheetView: View {
                 // 5. Connect / Disconnect Action
                 Section {
                     Button {
-                        applyFieldsToSync()
-                        sync.connectToHub(resolution: currentResolution)
-                        dismiss()
+                        link.connect()
                     } label: {
                         HStack {
                             Spacer()
@@ -186,7 +170,7 @@ struct ConnectionSheetView: View {
                             Spacer()
                         }
                     }
-                    .disabled(hubURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(link.hubURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                     if sync.wantsConnection {
                         Button("Disconnect", role: .destructive) {
@@ -210,19 +194,6 @@ struct ConnectionSheetView: View {
             .onDisappear {
                 discovery.stopBrowsing()
             }
-            .sheet(item: $sync.pendingCertTrust) { pending in
-                CertificateTrustSheetView(
-                    pending: pending,
-                    onTrust: { sync.approvePendingCertificate() },
-                    onReject: { sync.rejectPendingCertificate() }
-                )
-            }
         }
-    }
-
-    private func applyFieldsToSync() {
-        sync.hubBaseURL = hubURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        sync.pinnedCertSHA256 = certPinSHA256.trimmingCharacters(in: .whitespacesAndNewlines)
-        sync.apiToken = apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

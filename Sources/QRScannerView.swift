@@ -29,10 +29,7 @@ struct QRScannerSheetView: View {
                     .background(Color.black)
                 } else {
                     QRScannerCameraRepresentable(
-                        onCodeScanned: { raw in
-                            onCodeScanned(raw)
-                            dismiss()
-                        },
+                        onCodeScanned: onCodeScanned,
                         onError: { errMsg in
                             scannerError = errMsg
                         }

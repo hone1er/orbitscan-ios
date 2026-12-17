@@ -1,0 +1,403 @@
+// SPDX-License-Identifier: MPL-2.0
+import Combine
+import Foundation
+import ImageIO
+import SwiftUI
+import UIKit
+
+/// What the app knows about the projects in Studio, and everything it can ask Studio to do with them.
+@MainActor
+final class StudioStore: ObservableObject {
+    @Published private(set) var projects: [ProjectSummary] = []
+    @Published private(set) var projectsLoaded = false
+    /// The project that is open in Studio and here. There is always one at most.
+    @Published private(set) var project: ProjectDetail?
+    @Published private(set) var cadSetup: CadSetup?
+    @Published private(set) var cadJob: CadJob?
+    @Published private(set) var printers: [Printer] = []
+    @Published private(set) var printerId: String?
+    /// Slicers installed on the computer Studio runs on.
+    @Published private(set) var studioSlicers: [String] = []
+    /// What is being done right now, so its button can show it and cannot be pressed twice.
+    @Published private(set) var busy: Set<Action> = []
+    @Published var problem: String?
+    /// Blurry photos are worth knowing about while still standing at the part.
+    @Published private(set) var lastPhotoNote: PhotoNote?
+
+    enum Action: Hashable { case open, create, rename, delete, build, rescale, cleanup, cad, share, printer, deletePhoto }
+
+    struct PhotoNote: Equatable {
+        let id: String
+        let isRejected: Bool
+    }
+
+    let sync: OrbitSyncManager
+    private var watchers: Set<AnyCancellable> = []
+    private var refreshWork: Task<Void, Never>?
+    private var pollWork: Task<Void, Never>?
+    private let pictures = NSCache<NSString, UIImage>()
+
+    init(sync: OrbitSyncManager) {
+        self.sync = sync
+        pictures.totalCostLimit = 150 * 1024 * 1024
+        sync.studioEvents.sink { [weak self] event in self?.studioSaid(event.type, event.message) }.store(in: &watchers)
+        // Joined Studio, or another project: whatever was loaded before may be out of date.
+        sync.$isConnected.removeDuplicates().filter { $0 }
+            .sink { [weak self] _ in Task { await self?.refreshAll() } }.store(in: &watchers)
+        sync.$needsProject.removeDuplicates().filter { $0 }
+            .sink { [weak self] _ in
+                self?.project = nil
+                self?.cadJob = nil
+                Task { await self?.loadProjects() }
+            }.store(in: &watchers)
+    }
+
+    // MARK: - Keeping up to date
+
+    func refreshAll() async {
+        await loadProject()
+        await loadProjects()
+        await loadCad()
+        await loadPrinters()
+    }
+
+    private func studioSaid(_ type: String, _ message: JSON) {
+        switch type {
+        case "frame_added":
+            if let photo = StudioPhoto(message["frame"]) {
+                lastPhotoNote = PhotoNote(
+                    id: photo.id,
+                    isRejected: photo.isRejected
+                )
+            }
+            refreshSoon()
+        case "reconstruction_update", "reconstruction_complete", "metrology_updated", "session_updated", "autopilot_dispatched":
+            refreshSoon()
+        default: break
+        }
+    }
+
+    /// Photos can arrive several times a second. Load once things have settled for a moment.
+    private func refreshSoon() {
+        guard refreshWork == nil else { return }
+        refreshWork = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(500))
+            self?.refreshWork = nil
+            await self?.loadProject()
+        }
+    }
+
+    /// Ask again while something is running, in case a message was missed.
+    private func pollWhileWorking() {
+        let working = project?.build.status == .running || cadJob?.isActive == true
+        guard working else {
+            pollWork?.cancel()
+            pollWork = nil
+            return
+        }
+        guard pollWork == nil else { return }
+        pollWork = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(3))
+                guard !Task.isCancelled, let self else { return }
+                if self.project?.build.status == .running { await self.loadProject() }
+                if let id = self.cadJob?.id, self.cadJob?.isActive == true { await self.loadCadJob(id) }
+            }
+        }
+    }
+
+    func loadProjects() async {
+        guard let data = try? await sync.request("GET", "/api/sessions") else { return }
+        projects = JSON(data: data).array.compactMap(ProjectSummary.init)
+        projectsLoaded = true
+    }
+
+    func loadProject() async {
+        let id = sync.sessionId
+        guard let path = Self.path(id), let data = try? await sync.request("GET", path),
+              let loaded = ProjectDetail(JSON(data: data)), id == sync.sessionId else { return }
+        if project?.id != loaded.id { cadJob = nil }
+        let finishedBuild = project?.id == loaded.id && project?.build.status == .running && loaded.build.status != .running
+        if project != loaded { project = loaded }
+        pollWhileWorking()
+        if finishedBuild {
+            UINotificationFeedbackGenerator().notificationOccurred(loaded.build.status == .completed ? .success : .error)
+            await loadProjects()
+        }
+    }
+
+    // MARK: - Projects
+
+    func create(name: String, matPreset: String) async -> Bool {
+        await run(.create) {
+            let data = try await self.sync.request("POST", "/api/projects/new", body: ["name": name, "mat_preset": matPreset])
+            try await self.join(JSON(data: data))
+        }
+    }
+
+    func open(_ id: String) async -> Bool {
+        if project?.id == id { return true }
+        return await run(.open) {
+            guard let path = Self.path(id, under: "projects") else { return }
+            let data = try await self.sync.request("POST", path + "/open")
+            try await self.join(JSON(data: data))
+        }
+    }
+
+    /// Show the project right away, and move the photo connection to it.
+    private func join(_ reply: JSON) async throws {
+        guard let id = reply["id"].string else { return }
+        sync.projectChangedHere(id, name: reply["name"].string)
+        project = nil
+        cadJob = nil
+        await loadProject()
+        await loadProjects()
+        await loadCad()
+    }
+
+    func rename(_ id: String, to name: String) async {
+        await run(.rename) {
+            guard let path = Self.path(id) else { return }
+            _ = try await self.sync.request("POST", path + "/settings", body: ["name": name])
+            await self.loadProjects()
+            if self.project?.id == id { await self.loadProject() }
+        }
+    }
+
+    func delete(_ id: String) async {
+        await run(.delete) {
+            guard let path = Self.path(id) else { return }
+            _ = try await self.sync.request("DELETE", path, timeout: 60)
+            self.projects.removeAll { $0.id == id }
+            if self.project?.id == id || self.sync.sessionId == id {
+                self.project = nil
+                self.sync.rejoin()
+            }
+        }
+    }
+
+    // MARK: - Photos
+
+    func deletePhoto(_ photo: StudioPhoto) async {
+        await run(.deletePhoto) {
+            guard let path = self.openPath, let id = OrbitSyncManager.encodedSessionPathSegment(photo.id) else { return }
+            _ = try await self.sync.request("DELETE", "\(path)/frames/\(id)")
+            await self.loadProject()
+        }
+    }
+
+    /// Small pictures are kept in memory. Studio never changes one under the same address, except drawings of models.
+    func picture(_ path: String, version: String = "") async -> UIImage? {
+        let key = "\(path)#\(version)" as NSString
+        if let known = pictures.object(forKey: key) { return known }
+        guard let data = try? await sync.request("GET", path, timeout: 60),
+              let image = await Task.detached(operation: { Self.decode(data) }).value else { return nil }
+        pictures.setObject(image, forKey: key, cost: Int(image.size.width * image.size.height) * 4)
+        return image
+    }
+
+    /// A 48 MP photo would take 190 MB on screen. This keeps enough to judge sharpness, and reads it only once.
+    private nonisolated static func decode(_ data: Data) -> UIImage? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: 3200,
+        ]
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        return UIImage(cgImage: image)
+    }
+
+    // MARK: - 3D model
+
+    enum Detail: String, CaseIterable, Identifiable {
+        case preview, medium, full, raw
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .preview: return "Quick look"
+            case .medium: return "Balanced"
+            case .full: return "High detail"
+            case .raw: return "Everything"
+            }
+        }
+
+        var explanation: String {
+            switch self {
+            case .preview: return "Fastest. Good for checking that the photos work."
+            case .medium: return "Faster than high detail, and easier on the Mac."
+            case .full: return "Best for most parts."
+            case .raw: return "Very large and slow. Needs a lot of memory on the Mac."
+            }
+        }
+    }
+
+    func build(_ detail: Detail) async {
+        await run(.build) {
+            guard let path = self.openPath else { return }
+            _ = try await self.sync.request("POST", path + "/reconstruct", body: ["detail": detail.rawValue], timeout: 60)
+            await self.loadProject()
+        }
+    }
+
+    func cancelBuild() async {
+        await run(.build) {
+            guard let path = self.openPath else { return }
+            _ = try await self.sync.request("POST", path + "/reconstruct/cancel")
+            await self.loadProject()
+        }
+    }
+
+    /// Make one known dimension exact. `measured` is the same distance measured on the model, if the user picked one.
+    func setSize(known: Double, axis: String, measured: Double?) async -> Bool {
+        await run(.rescale) {
+            guard let path = self.openPath else { return }
+            var body: [String: Any] = ["known_dimension_mm": known, "axis": axis]
+            if let measured { body["measured_mm"] = measured }
+            _ = try await self.sync.request("POST", path + "/rescale", body: body, timeout: 120)
+            await self.loadProject()
+            await self.loadProjects()
+        }
+    }
+
+    func cleanUp() async {
+        await run(.cleanup) {
+            guard let path = self.openPath else { return }
+            _ = try await self.sync.request("POST", path + "/cad-cleanup", timeout: 300)
+            await self.loadProject()
+        }
+    }
+
+    // MARK: - CAD
+
+    func loadCad() async {
+        let id = sync.sessionId
+        guard let scan = OrbitSyncManager.encodedSessionPathSegment(id),
+              let data = try? await sync.request("GET", "/api/cad-agent/status?scan_id=\(scan)"), id == sync.sessionId else { return }
+        let status = JSON(data: data)
+        cadSetup = CadSetup(status)
+        let latest = status["recent_jobs"].array.compactMap(CadJob.init).first { $0.scanId == id }
+        if cadJob != latest { cadJob = latest }
+        pollWhileWorking()
+    }
+
+    private func loadCadJob(_ id: String) async {
+        guard let segment = OrbitSyncManager.encodedSessionPathSegment(id),
+              let data = try? await sync.request("GET", "/api/cad-agent/jobs/\(segment)"),
+              let job = CadJob(JSON(data: data)), job.scanId == sync.sessionId else { return }
+        let finished = cadJob?.isActive == true && !job.isActive
+        if cadJob != job { cadJob = job }
+        pollWhileWorking()
+        if finished {
+            UINotificationFeedbackGenerator().notificationOccurred(job.status == .completed ? .success : .warning)
+            await loadProject()
+            await loadProjects()
+        }
+    }
+
+    func startCad(material: String, notes: String) async -> Bool {
+        await run(.cad) {
+            guard let project = self.project else { return }
+            var body: [String: Any] = [
+                "scan_id": project.id, "material": material, "part_name": project.name,
+                "scale_confirmed": project.model?.hasRealSize ?? false,
+            ]
+            if !notes.isEmpty { body["notes"] = notes }
+            let data = try await self.sync.request("POST", "/api/cad-agent/run", body: body, timeout: 60)
+            self.cadJob = CadJob(JSON(data: data)["job"]) ?? self.cadJob
+            self.pollWhileWorking()
+        }
+    }
+
+    func cancelCad() async { await cadRequest("cancel", body: nil) }
+    func replyToCad(_ message: String) async -> Bool { await cadRequest("reply", body: ["message": message]) }
+
+    func changeCad(_ text: String) async -> Bool { await cadRequest("request-changes", body: ["instructions": text]) }
+
+    @discardableResult
+    private func cadRequest(_ what: String, body: [String: Any]?) async -> Bool {
+        await run(.cad) {
+            guard let id = self.cadJob.flatMap({ OrbitSyncManager.encodedSessionPathSegment($0.id) }) else { return }
+            let data = try await self.sync.request("POST", "/api/cad-agent/jobs/\(id)/\(what)", body: body, timeout: 60)
+            if let job = CadJob(JSON(data: data)["job"]) { self.cadJob = job }
+            self.pollWhileWorking()
+        }
+    }
+
+    // MARK: - Printing and sharing
+
+    func loadPrinters() async {
+        if let data = try? await sync.request("GET", "/api/printers") {
+            let reply = JSON(data: data)
+            printers = reply["printers"].array.compactMap(Printer.init)
+            printerId = reply["default_printer_id"].string
+        }
+        if let data = try? await sync.request("GET", "/api/printers/slicers") {
+            studioSlicers = JSON(data: data)["slicers"].array.filter { $0["installed"].bool }.compactMap { $0["name"].string }
+        }
+    }
+
+    func choosePrinter(_ id: String) async {
+        await run(.printer) {
+            _ = try await self.sync.request("POST", "/api/printers/default", body: ["printer_id": id])
+            self.printerId = id
+            await self.loadProject()
+        }
+    }
+
+    func openInSlicerOnMac() async -> Bool {
+        await run(.share) {
+            guard let path = self.openPath else { return }
+            _ = try await self.sync.request("POST", path + "/open-in-slicer", timeout: 60)
+        }
+    }
+
+    /// Download a file under a name that makes sense outside the app.
+    func fileToShare(_ path: String, name: String) async -> URL? {
+        var result: URL?
+        await run(.share) {
+            let downloaded = try await self.sync.download(path)
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Share-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let target = folder.appendingPathComponent(name)
+            try FileManager.default.moveItem(at: downloaded, to: target)
+            result = target
+        }
+        return result
+    }
+
+    func mesh(_ path: String) async throws -> STLMesh {
+        let file = try await sync.download(path)
+        defer { try? FileManager.default.removeItem(at: file) }
+        return try await Task.detached(priority: .userInitiated) {
+            try STLMesh(data: Data(contentsOf: file, options: .mappedIfSafe))
+        }.value
+    }
+
+    // MARK: - Helpers
+
+    private var openPath: String? { project.flatMap { Self.path($0.id) } }
+
+    private static func path(_ id: String, under kind: String = "sessions") -> String? {
+        OrbitSyncManager.encodedSessionPathSegment(id).map { "/api/\(kind)/\($0)" }
+    }
+
+    /// Run one thing at a time per kind, and say so when it fails. True when it worked.
+    @discardableResult
+    private func run(_ action: Action, _ work: @escaping () async throws -> Void) async -> Bool {
+        guard !busy.contains(action) else { return false }
+        busy.insert(action)
+        defer { busy.remove(action) }
+        do {
+            try await work()
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            problem = error.localizedDescription
+            return false
+        }
+    }
+}

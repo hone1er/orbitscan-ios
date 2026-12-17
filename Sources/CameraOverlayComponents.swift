@@ -182,7 +182,6 @@ struct QRPairingConfirmSheetView: View {
     let payload: PairingPayload
     let currentHubURL: String
     let currentCertPin: String
-    let hasActiveToken: Bool
     let onConfirm: () -> Void
     let onCancel: () -> Void
 
@@ -216,11 +215,6 @@ struct QRPairingConfirmSheetView: View {
 
                     VStack(alignment: .leading, spacing: 8) {
                         LabeledContent("Studio Hub", value: payload.hubBaseURL)
-                        if let sid = payload.sessionId {
-                            LabeledContent("Session ID", value: sid)
-                        } else {
-                            LabeledContent("Session ID", value: "Select after connecting")
-                        }
                         if let pin = payload.formattedPin {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text("Embedded TLS SHA-256 Pin")
@@ -242,9 +236,7 @@ struct QRPairingConfirmSheetView: View {
 
                     if isHostChange {
                         Label(
-                            hasActiveToken
-                                ? "Switching to a different Studio host will clear your current API token for security."
-                                : "This QR code switches from \(currentHubURL) to \(payload.hubBaseURL).",
+                            "This QR code switches from \(currentHubURL) to \(payload.hubBaseURL).",
                             systemImage: "exclamationmark.shield"
                         )
                         .font(.footnote)

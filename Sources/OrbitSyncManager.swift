@@ -38,6 +38,13 @@ struct PendingCertificateTrust: Identifiable, Equatable {
     }
 }
 
+/// Studio wants its API token. `studio` is the identity the typed token is for; it is never sent to another one.
+struct SignInRequest: Identifiable, Equatable {
+    let id = UUID()
+    let studio: String
+    let message: String
+}
+
 /// Parsed and strictly validated result from scanning an OrbitScan Studio QR code (`/api/qr` or `/api/bench-qr`).
 /// Only `https://` URLs targeting a verified local LAN / `.local` host (and optional valid 64-hex SHA-256 pin) are accepted.
 struct PairingPayload: Identifiable, Equatable {
@@ -139,6 +146,10 @@ struct PairingPayload: Identifiable, Equatable {
 /// with OrbitScan Studio over HTTPS + WSS with strict local-network TLS certificate trust.
 final class OrbitSyncManager: NSObject, ObservableObject {
     @Published private(set) var isConnected = false
+    /// Studio answers and has let this iPhone in. Unlike `isConnected` this does not need an open project.
+    @Published private(set) var studioReady = false
+    /// Studio is reachable, but no project is open there.
+    @Published private(set) var needsProject = false
     /// True from the moment the user connects until they disconnect, including while reconnecting.
     @Published private(set) var wantsConnection = false
     /// Studio asked this iPhone for a live camera view.
@@ -148,7 +159,8 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     @Published private(set) var studioScanName: String?
     /// Something the user must know about a photo that was not taken or not saved.
     @Published var captureProblem: String?
-    @Published var authRequired = false
+    /// Studio wants its API token before it lets this iPhone in.
+    @Published var signInRequest: SignInRequest?
     @Published var rttMs: Double = 0
     @Published var clockOffsetMs: Double = 0
     @Published var sessionFrameCount = 0
@@ -160,8 +172,10 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     /// The project open in Studio. Studio decides which one; this remembers the last for photos taken while away.
     var sessionId: String = ""
     var onProjectChange: ((String) -> Void)?
-    /// Optional ORBITSCAN_API_TOKEN kept strictly in memory, exchanged via `/api/auth/session` and sent via `X-OrbitScan-Token`.
-    var apiToken: String = ""
+    /// Optional ORBITSCAN_API_TOKEN, exchanged via `/api/auth/session` and sent via `X-OrbitScan-Token`.
+    /// It belongs to one Studio, whatever address that one is reached on. Any other never gets to see it.
+    private var apiToken = ""
+    private var tokenStudio = ""
 
     /// Optional explicit SHA-256 hex fingerprint (64 hex chars) to pin the Studio TLS leaf cert (thread-safe).
     var pinnedCertSHA256: String {
@@ -179,6 +193,8 @@ final class OrbitSyncManager: NSObject, ObservableObject {
 
     var onScheduledShutter: ((String, Double, CaptureTarget) -> Void)?
     var onRemoteTorchChange: ((Bool) -> Void)?
+    /// Every message Studio sends about the open project, on the main thread.
+    let studioEvents = PassthroughSubject<(type: String, message: JSON), Never>()
 
     /// Photos saved on this iPhone that Studio has not confirmed yet.
     private(set) var uploads: UploadQueue!
@@ -383,6 +399,19 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         return seenKeys[host.lowercased()] ?? trustedKeys[host.lowercased()] ?? ""
     }
 
+    /// Names the Studio at an address by its key, so the same Mac is recognised over Wi-Fi and USB-C.
+    private func studioIdentity(host: String) -> String {
+        // An IPv6 address has brackets in a URL, but not in a certificate challenge.
+        let name = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        let key = studioKey(host: name)
+        return key.isEmpty ? "host:\(name)" : key
+    }
+
+    private func token(forHost host: String?) -> String {
+        guard let host, !apiToken.isEmpty, tokenStudio == studioIdentity(host: host) else { return "" }
+        return apiToken
+    }
+
     private func lookupTrustedFingerprint(forHost host: String) -> String? {
         lock.lock()
         defer { lock.unlock() }
@@ -393,6 +422,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
 
     private enum AuthResult {
         case ok
+        case needsToken(SignInRequest)
         case denied(String)
         case unreachable(String)
     }
@@ -405,22 +435,22 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         }
         var request = URLRequest(url: url)
         request.timeoutInterval = 5
-        urlSession.dataTask(with: request) { [weak self] data, _, error in
+        urlSession.dataTask(with: request) { data, _, error in
             guard let data, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   obj["project_name"] != nil else {
                 completion(nil, error?.localizedDescription)
                 return
             }
-            let needsAuth = obj["auth_required"] as? Bool ?? false
-            DispatchQueue.main.async { self?.authRequired = needsAuth }
-            completion(needsAuth, nil)
+            completion(obj["auth_required"] as? Bool ?? false, nil)
         }.resume()
     }
 
     private func authenticate(base: String, needsAuth: Bool, completion: @escaping (AuthResult) -> Void) {
-        let token = apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let host = URLComponents(string: base)?.host ?? ""
+        let studio = studioIdentity(host: host)
+        let token = token(forHost: host)
         guard !token.isEmpty else {
-            completion(needsAuth ? .denied("Enter Studio API Token") : .ok)
+            completion(needsAuth ? .needsToken(SignInRequest(studio: studio, message: "This Studio is protected by an API token.")) : .ok)
             return
         }
         guard let url = URL(string: "\(base)/api/auth/session") else {
@@ -434,7 +464,8 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         urlSession.dataTask(with: request) { _, response, error in
             switch (response as? HTTPURLResponse)?.statusCode {
             case 200: completion(.ok)
-            case 401, 403: completion(.denied("Invalid API Token"))
+            case 401, 403:
+                completion(.needsToken(SignInRequest(studio: studio, message: "Studio did not accept that token. Check it and try again.")))
             default: completion(.unreachable("Auth error: \(error?.localizedDescription ?? "Studio had a problem")"))
             }
         }.resume()
@@ -451,9 +482,12 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     /// Reconnect to the last Studio when the app opens, unless the user disconnected on purpose.
     func connectOnLaunch(resolution: String) {
         let allowed = UserDefaults.standard.object(forKey: Self.autoConnectStorageKey) as? Bool ?? true
-        guard allowed, !wantsConnection, Self.encodedSessionPathSegment(sessionId) != nil else { return }
+        guard allowed, !wantsConnection, hasMetStudio else { return }
         connectToHub(resolution: resolution)
     }
+
+    /// This iPhone was connected to a Studio before, so there is something to reconnect to.
+    var hasMetStudio: Bool { !knownAddresses.isEmpty || !sessionId.isEmpty }
 
     /// Connect and stay connected: dropped connections are retried until `disconnect()`.
     func connectToHub(resolution: String? = nil) {
@@ -483,6 +517,8 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         wantsConnection = false
         UserDefaults.standard.set(false, forKey: Self.autoConnectStorageKey)
         closeSocket()
+        studioReady = false
+        needsProject = false
         statusMessage = "Disconnected"
     }
 
@@ -545,6 +581,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
 
     private func connectionLost() {
         closeSocket()
+        studioReady = false
         guard wantsConnection, pendingCertTrust == nil else { return }
         let delay = Self.reconnectDelays[min(failedAttempts, Self.reconnectDelays.count - 1)]
         failedAttempts += 1
@@ -560,6 +597,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     /// Stop trying: retrying cannot help until the user changes something.
     private func stopConnecting(_ message: String) {
         closeSocket()
+        studioReady = false
         wantsConnection = false
         statusMessage = message
     }
@@ -596,6 +634,9 @@ final class OrbitSyncManager: NSObject, ObservableObject {
                 guard let self, self.connectionAttempt == attempt else { return }
                 switch result {
                 case .ok: self.joinOpenProject(base: base, attempt: attempt)
+                case .needsToken(let request):
+                    self.stopConnecting("Not signed in to Studio")
+                    self.signInRequest = request
                 case .denied(let message): self.stopConnecting(message)
                 case .unreachable: self.connectionLost()
                 }
@@ -615,14 +656,60 @@ final class OrbitSyncManager: NSObject, ObservableObject {
                 guard let self, self.connectionAttempt == attempt else { return }
                 switch (response as? HTTPURLResponse)?.statusCode {
                 case 200:
-                    if let id = reply?["id"] as? String { self.setProject(id) }
-                    self.checkScanThenOpenSocket(base: base, attempt: attempt)
+                    self.activeBase = base
+                    self.studioReady = true
+                    if let id = reply?["id"] as? String {
+                        self.setProject(id)
+                        self.checkScanThenOpenSocket(base: base, attempt: attempt)
+                    } else {
+                        self.waitForProject()
+                    }
                 case 404: // Studio from before projects: stay with the scan from the QR code
                     self.checkScanThenOpenSocket(base: base, attempt: attempt)
                 default: self.connectionLost()
                 }
             }
         }.resume()
+    }
+
+    /// Connected, but there is nothing to join yet. The user opens or starts a project in the app.
+    private func waitForProject() {
+        failedAttempts = 0
+        needsProject = true
+        studioScanName = nil
+        sessionFrameCount = 0
+        if !sessionId.isEmpty {
+            sessionId = ""
+            onProjectChange?("")
+        }
+        statusMessage = "Connected. No project is open."
+        // Keep looking: one may be opened on the Mac, or Studio may go away.
+        let check = DispatchWorkItem { [weak self] in self?.startAttempt() }
+        reconnectWork = check
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: check)
+    }
+
+    /// The user typed the API token.
+    func signIn(token: String, for request: SignInRequest) {
+        apiToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        tokenStudio = request.studio
+        signInRequest = nil
+        connectToHub()
+    }
+
+    /// The app opened or started a project itself. Studio also says so, but the app should not have to wait for that.
+    func projectChangedHere(_ id: String, name: String?) {
+        guard id != sessionId else { return }
+        setProject(id)
+        studioScanName = name
+        rejoin()
+    }
+
+    /// The app opened, started or deleted a project itself: join what is open now without waiting for a retry.
+    func rejoin() {
+        guard wantsConnection else { return }
+        failedAttempts = 0
+        startAttempt()
     }
 
     private func setProject(_ id: String) {
@@ -648,7 +735,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     private func checkScanThenOpenSocket(base: String, attempt: Int) {
         guard let session = Self.encodedSessionPathSegment(sessionId),
               let url = URL(string: "\(base)/api/sessions/\(session)") else {
-            stopConnecting("Open a project in Studio on your Mac, then connect again.")
+            waitForProject()
             return
         }
         var request = URLRequest(url: url)
@@ -659,7 +746,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
                 guard let self, self.connectionAttempt == attempt else { return }
                 switch (response as? HTTPURLResponse)?.statusCode {
                 case 200: self.openSocket(base: base, session: session)
-                case 404: self.stopConnecting("This scan was deleted in Studio. Scan the new QR code.")
+                case 404: self.waitForProject()
                 default: self.connectionLost()
                 }
             }
@@ -678,6 +765,9 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         request.timeoutInterval = 8
         applyAuthHeader(&request)
         let task = urlSession.webSocketTask(with: request)
+        // Studio sends the whole project after a change. With many photos that is more than the default 1 MB,
+        // which would close the connection.
+        task.maximumMessageSize = 32 * 1024 * 1024
         wsTask = task
         activeBase = base
         task.resume()
@@ -688,6 +778,8 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     fileprivate func socketOpened(_ task: URLSessionWebSocketTask) {
         guard task === wsTask else { return }
         isConnected = true
+        studioReady = true
+        needsProject = false
         failedAttempts = 0
         lastMessageAt = Date()
         announcedClockSync = false
@@ -766,6 +858,11 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         sendJSON(["type": "trigger_capture", "lead_ms": leadMs])
     }
 
+    /// The camera is on screen, so a photo asked for by Studio can be taken.
+    var cameraIsOpen = false {
+        didSet { if cameraIsOpen != oldValue { sendStatus(resolution: lastReportedResolution) } }
+    }
+
     func sendStatus(resolution: String) {
         lastReportedResolution = resolution
         sendJSON([
@@ -774,7 +871,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             "rtt_ms": round(rttMs * 10) / 10,
             "clock_offset_ms": round(clockOffsetMs * 10) / 10,
             "resolution": resolution,
-            "ready": true,
+            "ready": cameraIsOpen,
             "pending_uploads": uploads.waitingCount,
         ])
     }
@@ -809,6 +906,14 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         save(kind: .photo, shotId: shotId, target: target, fields: fields, files: files)
     }
 
+    /// A photo from the Photos app. It waits and sends like one taken here.
+    func uploadImported(_ data: Data, fileExtension: String, mimeType: String, target: CaptureTarget) {
+        let name = "import_\(UUID().uuidString.prefix(8).lowercased())"
+        let fields = ["camera_role": "single", "pair_id": name, "device_name": "\(UIDevice.current.name) (Photos)"]
+        let file = UploadAttachment(field: "file", filename: "\(name).\(fileExtension)", mimeType: mimeType, data: data)
+        save(kind: .photo, shotId: name, target: target, fields: fields, files: [file])
+    }
+
     func uploadFocusBracket(images: [Data], shotId: String, target: CaptureTarget) {
         let fields = [
             "camera_role": "single",
@@ -830,6 +935,10 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     /// The scan and Mac that are open now. Take this when the shutter is pressed, not when the photo is ready:
     /// a focus stack takes seconds, and the user may have opened another scan by then.
     func captureTarget() -> CaptureTarget {
+        captureTarget(sessionId: sessionId)
+    }
+
+    func captureTarget(sessionId: String) -> CaptureTarget {
         let host = currentStudioHost
         return CaptureTarget(sessionId: sessionId, studioKey: studioKey(host: host), studioHost: host)
     }
@@ -884,6 +993,69 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         }
     }
 
+    // MARK: - Requests to Studio
+
+    enum StudioError: LocalizedError {
+        case notConnected
+        case refused(Int, String)
+
+        var errorDescription: String? {
+            switch self {
+            case .notConnected: return "Studio is not connected."
+            case .refused(_, let message): return message
+            }
+        }
+    }
+
+    /// Ask Studio for something, with the same certificate checks and sign-in as the rest of the connection.
+    @MainActor
+    func request(_ method: String, _ path: String, body: [String: Any]? = nil, timeout: TimeInterval = 20) async throws -> Data {
+        let request = try studioRequest(method, path, body: body, timeout: timeout)
+        let (data, response) = try await urlSession.data(for: request)
+        try check(response, body: data)
+        return data
+    }
+
+    /// Download a file to a temporary place. The caller moves or deletes it.
+    @MainActor
+    func download(_ path: String) async throws -> URL {
+        let request = try studioRequest("GET", path, body: nil, timeout: 120)
+        let (file, response) = try await urlSession.download(for: request)
+        do {
+            try check(response, body: (try? Data(contentsOf: file, options: .mappedIfSafe)) ?? Data())
+        } catch {
+            try? FileManager.default.removeItem(at: file)
+            throw error
+        }
+        return file
+    }
+
+    @MainActor
+    private func studioRequest(_ method: String, _ path: String, body: [String: Any]?, timeout: TimeInterval) throws -> URLRequest {
+        guard studioReady, let base = activeBase else { throw StudioError.notConnected }
+        // Paths come from Studio's replies. Never let one point the sign-in token at another server.
+        guard path.hasPrefix("/api/"), let url = URL(string: base + path) else {
+            throw StudioError.refused(0, "Studio sent an address the app cannot use.")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.timeoutInterval = timeout
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        if method == "POST" {
+            // Studio only accepts JSON here, even when there is nothing to say.
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body ?? [:])
+        }
+        applyAuthHeader(&request)
+        return request
+    }
+
+    private func check(_ response: URLResponse, body: Data) throws {
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard !(200..<300).contains(status) else { return }
+        throw StudioError.refused(status, JSON(data: body)["detail"].string ?? "Studio could not do this (error \(status)).")
+    }
+
     // MARK: - Private WS & Helpers
 
     private func applyAuthHeader(_ request: inout URLRequest) {
@@ -891,9 +1063,9 @@ final class OrbitSyncManager: NSObject, ObservableObject {
               scheme == "https" || scheme == "wss" else {
             return
         }
-        let trimmedToken = apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedToken.isEmpty {
-            request.setValue(trimmedToken, forHTTPHeaderField: "X-OrbitScan-Token")
+        let token = token(forHost: request.url?.host)
+        if !token.isEmpty {
+            request.setValue(token, forHTTPHeaderField: "X-OrbitScan-Token")
         }
     }
 
@@ -926,6 +1098,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         guard let data = text.data(using: .utf8),
               let msg = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = msg["type"] as? String else { return }
+        DispatchQueue.main.async { self.studioEvents.send((type, JSON(msg))) }
 
         if type == "clock_pong",
            let t0 = msg["t0"] as? Double,

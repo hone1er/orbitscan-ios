@@ -159,7 +159,13 @@ DispatchQueue.concurrentPerform(iterations: 2_000) { index in
     pipeline.markExposureComplete(photoID: id)
     save(pipeline, id)
 }
-let names = results.list.map(\.shotId).sorted { $0.count == $1.count ? $0 < $1 : $0.count < $1.count }
+let names: [String] = results.list.map(\.shotId).sorted { (a: String, b: String) -> Bool in
+    a.count == b.count ? a < b : a.count < b.count
+}
 check(pipeline.inFlightCount == 0 && !names.isEmpty, "every accepted photo finished")
-check(names == (1...names.count).map { String(format: "shot_%03d", $0) }, "no number is skipped or used twice")
+// Spelled out in steps: older compilers give up on this as one expression.
+let expectedNames: [String] = results.list.indices.map { (index: Int) -> String in
+    String(format: "shot_%03d", index + 1)
+}
+check(names == expectedNames, "no number is skipped or used twice")
 print("All capture pipeline checks passed")

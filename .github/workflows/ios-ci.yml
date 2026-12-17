@@ -68,6 +68,11 @@ jobs:
           swiftc Sources/UploadQueue.swift Tests/UploadQueueCheck/main.swift -o "$RUNNER_TEMP/upload-queue-check"
           "$RUNNER_TEMP/upload-queue-check"
 
+      - name: Capture pipeline checks (fast taps, out-of-order photos, lost callbacks)
+        run: |
+          swiftc Sources/CapturePipeline.swift Tests/CapturePipelineCheck/main.swift -o "$RUNNER_TEMP/capture-pipeline-check"
+          "$RUNNER_TEMP/capture-pipeline-check"
+
       - name: Validate Info.plist
         run: plutil -lint Info.plist
 

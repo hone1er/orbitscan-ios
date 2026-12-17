@@ -25,6 +25,24 @@ struct ConnectionSheetView: View {
                     } footer: {
                         Text("Photos go to the project that is open in Studio on your Mac.")
                     }
+
+                    Section {
+                        Button {
+                            sync.runClockSyncBurst()
+                        } label: {
+                            Label("Re-Sync Shutter Clock", systemImage: "clock.arrow.2.circlepath")
+                        }
+                        Button {
+                            sync.triggerCapture(leadMs: 90)
+                            dismiss()
+                        } label: {
+                            Label("Trigger Synced Studio Shot", systemImage: "bolt.horizontal.circle.fill")
+                        }
+                    } header: {
+                        Text("Rig & Shutter Sync")
+                    } footer: {
+                        Text("A synced shot fires every camera connected to Studio at the same moment.")
+                    }
                 }
 
                 // 1. Quick QR Code Pairing

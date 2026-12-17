@@ -6,6 +6,7 @@ import CoreVideo
 import Foundation
 import ImageIO
 import UIKit
+import os
 
 enum CaptureSensorMode: String, CaseIterable, Identifiable {
     case rear48MP = "Rear 48MP + LiDAR"
@@ -113,8 +114,12 @@ final class PrecisionCameraController: NSObject, ObservableObject {
     private static let depthStorageKey = "org.orbitscan.ios.depthCapture.v1"
     @Published var liveCenterDepthMeters: Float?
     @Published var isCapturingBracket = false
-    /// True from the shutter press until the photo is in hand. The camera takes one photo at a time.
-    @Published var isTakingPhoto = false
+    /// Photos the camera can work on at once: one exposing, the others being saved.
+    static let maxInFlightCaptures = 4
+    /// True while the sensor exposes a photo, or while `maxInFlightCaptures` photos are still being saved.
+    @Published var isShutterBusy = false
+    /// Photos taken but not handed over yet.
+    @Published var inFlightCaptureCount = 0
     @Published var torchEnabled = false
     @Published var torchAvailable = false
     @Published var lastResolution = "--"
@@ -138,6 +143,8 @@ final class PrecisionCameraController: NSObject, ObservableObject {
 
     let session = AVCaptureSession()
     private let sessionQueue = DispatchQueue(label: "org.orbitscan.ios.camera.session", qos: .userInitiated)
+    /// Encodes photos and depth maps in order, so saving never holds up `sessionQueue` or the next photo.
+    private let processingQueue = DispatchQueue(label: "org.orbitscan.ios.camera.processing", qos: .userInitiated)
     private let depthQueue = DispatchQueue(label: "org.orbitscan.ios.camera.depth", qos: .utility)
     private let photoOutput = AVCapturePhotoOutput()
     private let depthDataOutput = AVCaptureDepthDataOutput()
@@ -159,19 +166,22 @@ final class PrecisionCameraController: NSObject, ObservableObject {
     private var lastDepthSampleTime: CFTimeInterval = 0
     private var telemetryTimer: Timer?
 
-    // In-flight single-capture aggregation (handles ProRAW + processed HEVC dual callbacks cleanly)
-    private var pendingCompletion: ((CapturedPhotoPayload?) -> Void)?
-    private var pendingPhotoID: Int64?
-    private static let photoTimeout: TimeInterval = 15
-    private var pendingProcessedImageData: Data?
-    private var pendingRawImageData: Data?
-    private var pendingDepthBin: Data?
-    private var pendingDepthMeta: String?
-    private var pendingMotionSnapshot: MotionTelemetry?
-    private var pendingCameraSnapshot: CameraCaptureMetadata?
+    /// How the phone was held and set at the moment of the press.
+    private struct CaptureSnapshot {
+        let motion: MotionTelemetry
+        let camera: CameraCaptureMetadata
+    }
+
+    private let pipeline = CapturePipeline<CaptureSnapshot>(maxInFlight: maxInFlightCaptures)
+    /// Presses sent to `sessionQueue` and not yet accepted or refused. Main queue only.
+    private var undecidedPresses = 0
+    private static let logger = Logger(subsystem: "org.orbitscan.ios", category: "camera")
 
     override init() {
         super.init()
+        pipeline.onChange = { [weak self] in
+            DispatchQueue.main.async { self?.publishPipelineState() }
+        }
         startMotionUpdates()
     }
 
@@ -305,6 +315,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
                 }
             }
 
+            self.enableFastCapture()
             self.session.commitConfiguration()
 
             let fmt = cam.activeFormat
@@ -348,6 +359,25 @@ final class PrecisionCameraController: NSObject, ObservableObject {
                 self.startTelemetryTimer()
             }
         }
+    }
+
+    /// Turn on the iOS 17 fast shutter features this camera supports. Call before `commitConfiguration()`, once
+    /// every output and photo option is set, because those change what is supported.
+    /// Each feature needs the one before it, and turning on an unsupported one crashes the app.
+    private func enableFastCapture() {
+        if photoOutput.isZeroShutterLagSupported {
+            photoOutput.isZeroShutterLagEnabled = true
+        }
+        if photoOutput.isResponsiveCaptureSupported {
+            photoOutput.isResponsiveCaptureEnabled = true
+        }
+        if photoOutput.isFastCapturePrioritizationSupported {
+            photoOutput.isFastCapturePrioritizationEnabled = true
+        }
+        let zeroLag = photoOutput.isZeroShutterLagEnabled
+        let responsive = photoOutput.isResponsiveCaptureEnabled
+        let fast = photoOutput.isFastCapturePrioritizationEnabled
+        Self.logger.notice("Fast capture: zeroShutterLag=\(zeroLag) responsive=\(responsive) fastPrioritization=\(fast)")
     }
 
     /// Start or stop live view pictures without touching focus, exposure, or photo settings.
@@ -584,141 +614,223 @@ final class PrecisionCameraController: NSObject, ObservableObject {
     }
 
     /// Capture a single full-resolution 48MP HEIF (or ProRAW pipeline HEIF) photo with optional LiDAR depth + motion telemetry.
+    /// The next photo can be taken as soon as this one is exposed, while it is still being saved.
+    /// `shotId` is the name Studio gave the shot; without one, an accepted photo gets the next number.
     /// `started` runs on the main queue only when the camera really takes the photo, never for a refused press.
+    /// `completion` gets the name of the photo, and no payload when there is no photo.
     func captureFullResolutionPhoto(
+        shotId: String? = nil,
         started: (() -> Void)? = nil,
-        completion: @escaping (CapturedPhotoPayload?) -> Void
+        completion: @escaping (_ shotId: String?, _ payload: CapturedPhotoPayload?) -> Void
     ) {
-        let motionSnapshot = motion
-        let cameraSnapshot = CameraCaptureMetadata(
-            iso: currentISO,
-            shutterSeconds: currentShutterSeconds,
-            lensPosition: currentLensPosition,
-            sensorMode: sensorMode.rawValue,
-            isProRAW: useAppleProRAW && proRAWSupported,
-            lidarAvailable: lidarAvailable,
-            resolution: lastResolution
+        takePhoto(shotId: shotId, inBracket: false, started: started, completion: completion)
+    }
+
+    private func takePhoto(
+        shotId: String?,
+        inBracket: Bool,
+        started: (() -> Void)?,
+        completion: @escaping (_ shotId: String?, _ payload: CapturedPhotoPayload?) -> Void
+    ) {
+        let snapshot = CaptureSnapshot(
+            motion: motion,
+            camera: CameraCaptureMetadata(
+                iso: currentISO,
+                shutterSeconds: currentShutterSeconds,
+                lensPosition: currentLensPosition,
+                sensorMode: sensorMode.rawValue,
+                isProRAW: useAppleProRAW && proRAWSupported,
+                lidarAvailable: lidarAvailable,
+                resolution: lastResolution
+            )
         )
+        // Close the shutter now, so a quick second tap waits for the answer to this one.
+        onMain {
+            self.undecidedPresses += 1
+            self.publishPipelineState()
+        }
 
-        sessionQueue.async { [weak self] in
-            guard let self = self else { return }
-            // One capture at a time: a second press must not replace the first photo's completion handler.
-            guard self.pendingCompletion == nil else {
-                DispatchQueue.main.async { self.lastStatus = "Still saving the last photo…" }
-                completion(nil)
-                return
-            }
-            // capturePhoto(with:delegate:) throws when the camera is paused or interrupted.
-            guard self.session.isRunning,
-                  let connection = self.photoOutput.connection(with: .video),
-                  connection.isEnabled, connection.isActive else {
-                DispatchQueue.main.async {
-                    self.lastStatus = "Camera not ready. Try again."
-                    self.isTakingPhoto = false
-                }
-                completion(nil)
-                return
-            }
+        sessionQueue.async {
+            let refusal = self.startPhoto(
+                shotId: shotId, inBracket: inBracket, snapshot: snapshot, started: started, completion: completion
+            )
             DispatchQueue.main.async {
-                self.isTakingPhoto = true
-                started?()
+                if let refusal { self.lastStatus = refusal }
+                self.undecidedPresses -= 1
+                self.publishPipelineState()
             }
-            self.pendingCompletion = completion
-            self.pendingProcessedImageData = nil
-            self.pendingRawImageData = nil
-            self.pendingDepthBin = nil
-            self.pendingDepthMeta = nil
-            self.pendingMotionSnapshot = motionSnapshot
-            self.pendingCameraSnapshot = cameraSnapshot
-
-            let settings: AVCapturePhotoSettings
-            let wantProRAW = self.useAppleProRAW && self.photoOutput.isAppleProRAWEnabled
-            if wantProRAW,
-               let rawType = self.photoOutput.availableRawPhotoPixelFormatTypes.first(where: {
-                   AVCapturePhotoOutput.isAppleProRAWPixelFormat($0)
-               }) {
-                // Capture Apple ProRAW alongside a full-res HEIC so Studio upload stays 100% format-compatible.
-                settings = AVCapturePhotoSettings(
-                    rawPixelFormatType: rawType,
-                    processedFormat: [AVVideoCodecKey: AVVideoCodecType.hevc]
-                )
-            } else if self.photoOutput.availablePhotoCodecTypes.contains(.hevc) {
-                settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
-            } else {
-                settings = AVCapturePhotoSettings()
-            }
-
-            settings.maxPhotoDimensions = self.photoOutput.maxPhotoDimensions
-            settings.photoQualityPrioritization = self.photoOutput.maxPhotoQualityPrioritization
-            if self.depthCaptureEnabled && self.photoOutput.isDepthDataDeliveryEnabled {
-                settings.isDepthDataDeliveryEnabled = true
-                settings.embedsDepthDataInPhoto = true
-            }
-
-            let photoID = settings.uniqueID
-            self.pendingPhotoID = photoID
-            self.photoOutput.capturePhoto(with: settings, delegate: self)
-
-            // If iOS never reports back (for example after an interruption), free the shutter again.
-            self.sessionQueue.asyncAfter(deadline: .now() + Self.photoTimeout) { [weak self] in
-                self?.finishCapture(photoID, problem: "The camera did not answer. Try again.")
-            }
+            if refusal != nil { completion(nil, nil) }
         }
     }
 
+    /// Runs on sessionQueue. Returns why the camera cannot take the photo, or nil when it is taking it.
+    private func startPhoto(
+        shotId: String?,
+        inBracket: Bool,
+        snapshot: CaptureSnapshot,
+        started: (() -> Void)?,
+        completion: @escaping (_ shotId: String?, _ payload: CapturedPhotoPayload?) -> Void
+    ) -> String? {
+        // capturePhoto(with:delegate:) throws when the camera is paused or interrupted.
+        guard session.isRunning,
+              let connection = photoOutput.connection(with: .video),
+              connection.isEnabled, connection.isActive else {
+            return "Camera not ready. Try again."
+        }
+
+        let settings = makePhotoSettings()
+        // Accept last: from here on the photo is taken, so only real photos use a number.
+        let accepted = pipeline.accept(
+            photoID: settings.uniqueID, shotId: shotId, inBracket: inBracket, snapshot: snapshot
+        ) { finished in
+            if let problem = finished.problem {
+                DispatchQueue.main.async { self.lastStatus = problem }
+            }
+            completion(finished.shotId, Self.payload(from: finished))
+        }
+        if case .failure(let refusal) = accepted { return refusal.message }
+
+        if let started { DispatchQueue.main.async(execute: started) }
+        photoOutput.capturePhoto(with: settings, delegate: self)
+        return nil
+    }
+
+    private func makePhotoSettings() -> AVCapturePhotoSettings {
+        let settings: AVCapturePhotoSettings
+        let wantProRAW = useAppleProRAW && photoOutput.isAppleProRAWEnabled
+        if wantProRAW,
+           let rawType = photoOutput.availableRawPhotoPixelFormatTypes.first(where: {
+               AVCapturePhotoOutput.isAppleProRAWPixelFormat($0)
+           }) {
+            // Capture Apple ProRAW alongside a full-res HEIC so Studio upload stays 100% format-compatible.
+            settings = AVCapturePhotoSettings(
+                rawPixelFormatType: rawType,
+                processedFormat: [AVVideoCodecKey: AVVideoCodecType.hevc]
+            )
+        } else if photoOutput.availablePhotoCodecTypes.contains(.hevc) {
+            settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
+        } else {
+            settings = AVCapturePhotoSettings()
+        }
+
+        settings.maxPhotoDimensions = photoOutput.maxPhotoDimensions
+        // `.quality` can hold the camera for seconds per photo, so use it only when the user asked for ProRAW.
+        let wanted: AVCapturePhotoOutput.QualityPrioritization = wantProRAW ? .quality : .balanced
+        let highest = photoOutput.maxPhotoQualityPrioritization
+        settings.photoQualityPrioritization = wanted.rawValue <= highest.rawValue ? wanted : highest
+        if depthCaptureEnabled && photoOutput.isDepthDataDeliveryEnabled {
+            settings.isDepthDataDeliveryEnabled = true
+            settings.embedsDepthDataInPhoto = true
+        }
+        return settings
+    }
+
+    /// Main queue only. Reads the pipeline here, so an older update can never replace a newer one.
+    private func publishPipelineState() {
+        let count = pipeline.inFlightCount
+        let busy = undecidedPresses > 0 || pipeline.isShutterBusy
+        if inFlightCaptureCount != count { inFlightCaptureCount = count }
+        if isShutterBusy != busy { isShutterBusy = busy }
+    }
+
+    private func onMain(_ work: @escaping () -> Void) {
+        if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
+    }
+
     /// Capture a multi-plane 48MP macro focus bracket (near / mid / far) for zero-blur focus stacking.
+    /// Waits until earlier photos are saved, then refuses other photos until the last plane is done.
     func captureFocusBracket(
         lensPositions: [Float] = [0.28, 0.48, 0.68],
+        shotId: String? = nil,
         started: (() -> Void)? = nil,
-        completion: @escaping ([Data]) -> Void
+        completion: @escaping (_ shotId: String?, _ images: [Data]) -> Void
     ) {
         guard let dev = activeDevice, dev.isLockingFocusWithCustomLensPositionSupported else {
-            captureFullResolutionPhoto(started: started) { payload in
-                completion(payload.map { [$0.imageData] } ?? [])
+            captureFullResolutionPhoto(shotId: shotId, started: started) { name, payload in
+                completion(name, payload.map { [$0.imageData] } ?? [])
             }
             return
         }
+        let reserved = pipeline.reserveForBracket { [weak self] in
+            DispatchQueue.main.async {
+                self?.runFocusBracket(
+                    on: dev, lensPositions: lensPositions, shotId: shotId, started: started, completion: completion
+                )
+            }
+        }
+        onMain {
+            if reserved { self.isCapturingBracket = true }
+            self.lastStatus = reserved
+                ? "Focus Bracketing (\(lensPositions.count)× 48MP)…"
+                : CapturePipeline<CaptureSnapshot>.Refusal.bracketRunning.message
+        }
+        if !reserved { completion(nil, []) }
+    }
+
+    /// Every step runs on the main queue.
+    private func runFocusBracket(
+        on dev: AVCaptureDevice,
+        lensPositions: [Float],
+        shotId: String?,
+        started: (() -> Void)?,
+        completion: @escaping (_ shotId: String?, _ images: [Data]) -> Void
+    ) {
         let restoreAuto = !focusLocked
         let prevPosition = dev.lensPosition
-        DispatchQueue.main.async {
-            self.isCapturingBracket = true
-            self.lastStatus = "Focus Bracketing (\(lensPositions.count)× 48MP)…"
-        }
-
         var captured: [Data] = []
-        func step(_ idx: Int) {
-            if idx >= lensPositions.count {
-                try? dev.lockForConfiguration()
+        // All planes share one name: Studio's, or the number the first saved plane got.
+        var name = shotId
+        var hasStarted = false
+
+        func finish() {
+            if (try? dev.lockForConfiguration()) != nil {
                 if restoreAuto && dev.isFocusModeSupported(.continuousAutoFocus) {
                     dev.focusMode = .continuousAutoFocus
                 } else {
                     dev.setFocusModeLocked(lensPosition: prevPosition, completionHandler: nil)
                 }
                 dev.unlockForConfiguration()
-                DispatchQueue.main.async {
-                    self.isCapturingBracket = false
-                    self.isTakingPhoto = false
-                    self.lastStatus = "Bracket Ready (\(captured.count) planes)"
-                }
-                completion(captured)
+            }
+            pipeline.endBracket()
+            isCapturingBracket = false
+            // With no planes, keep the status that says why.
+            if !captured.isEmpty { lastStatus = "Bracket Ready (\(captured.count) planes)" }
+            completion(name, captured)
+        }
+
+        func step(_ idx: Int) {
+            guard idx < lensPositions.count else {
+                finish()
                 return
             }
-
-            let targetPos = max(0.0, min(1.0, lensPositions[idx]))
-            do {
-                try dev.lockForConfiguration()
-                dev.setFocusModeLocked(lensPosition: targetPos) { _ in
-                    // 120 ms optical voice-coil settle before firing 48MP shutter
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                        self.captureFullResolutionPhoto(started: idx == 0 ? started : nil) { payload in
+            var focused = false
+            func takePlane() {
+                guard !focused else { return }
+                focused = true
+                // 120 ms optical voice-coil settle before firing 48MP shutter
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                    self.takePhoto(shotId: name, inBracket: true, started: {
+                        if !hasStarted { started?() }
+                        hasStarted = true
+                    }) { planeName, payload in
+                        DispatchQueue.main.async {
                             if let data = payload?.imageData {
                                 captured.append(data)
+                                name = planeName
                             }
                             step(idx + 1)
                         }
                     }
                 }
+            }
+            do {
+                try dev.lockForConfiguration()
+                dev.setFocusModeLocked(lensPosition: max(0.0, min(1.0, lensPositions[idx]))) { _ in
+                    DispatchQueue.main.async { takePlane() }
+                }
                 dev.unlockForConfiguration()
+                // If iOS never reports the focus (for example after an interruption), do not keep the camera reserved.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { takePlane() }
             } catch {
                 step(idx + 1)
             }
@@ -738,7 +850,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         )
     }
 
-    private func extractFloat32Depth(_ depthData: AVDepthData, motionSnapshot: MotionTelemetry?) -> (Data, String)? {
+    private func extractFloat32Depth(_ depthData: AVDepthData, motionSnapshot: MotionTelemetry) -> (Data, String)? {
         let converted = depthData.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32)
         let pb = converted.depthDataMap
         CVPixelBufferLockBaseAddress(pb, .readOnly)
@@ -761,10 +873,8 @@ final class PrecisionCameraController: NSObject, ObservableObject {
             "is_filtered": converted.isDepthDataFiltered,
             "accuracy": converted.depthDataAccuracy == .absolute ? "absolute" : "relative",
         ]
-        if let m = motionSnapshot {
-            for (k, v) in m.toJSONDictionary() {
-                metaObj[k] = v
-            }
+        for (k, v) in motionSnapshot.toJSONDictionary() {
+            metaObj[k] = v
         }
         let metaData = try? JSONSerialization.data(withJSONObject: metaObj)
         let metaStr = metaData.flatMap { String(data: $0, encoding: .utf8) } ?? "{\"width\":\(w),\"height\":\(h)}"
@@ -775,15 +885,24 @@ final class PrecisionCameraController: NSObject, ObservableObject {
 extension PrecisionCameraController: AVCapturePhotoCaptureDelegate {
     func photoOutput(
         _ output: AVCapturePhotoOutput,
+        didCapturePhotoFor resolvedSettings: AVCaptureResolvedPhotoSettings
+    ) {
+        pipeline.markExposureComplete(photoID: resolvedSettings.uniqueID)
+    }
+
+    func photoOutput(
+        _ output: AVCapturePhotoOutput,
         didFinishProcessingPhoto photo: AVCapturePhoto,
         error: Error?
     ) {
-        // Everything about the photo in progress is used only on sessionQueue, where captures start.
-        sessionQueue.async { self.processed(photo, error: error) }
+        pipeline.noteAnswer(photoID: photo.resolvedSettings.uniqueID)
+        processingQueue.async { self.encode(photo, error: error) }
     }
 
-    private func processed(_ photo: AVCapturePhoto, error: Error?) {
-        guard photo.resolvedSettings.uniqueID == pendingPhotoID else { return } // it already timed out
+    /// Runs on processingQueue.
+    private func encode(_ photo: AVCapturePhoto, error: Error?) {
+        let photoID = photo.resolvedSettings.uniqueID
+        guard let snapshot = pipeline.snapshot(photoID: photoID) else { return } // it already timed out
         if let error = error {
             DispatchQueue.main.async {
                 self.lastStatus = "Capture failed: \(error.localizedDescription)"
@@ -791,17 +910,19 @@ extension PrecisionCameraController: AVCapturePhotoCaptureDelegate {
             return
         }
 
-        if let avDepth = photo.depthData,
-           let extracted = extractFloat32Depth(avDepth, motionSnapshot: pendingMotionSnapshot) {
-            pendingDepthBin = extracted.0
-            pendingDepthMeta = extracted.1
-        }
-
-        guard let data = photo.fileDataRepresentation() else { return }
-        if photo.isRawPhoto {
-            pendingRawImageData = data
-        } else {
-            pendingProcessedImageData = data
+        let depth = photo.depthData.flatMap { extractFloat32Depth($0, motionSnapshot: snapshot.motion) }
+        let data = photo.fileDataRepresentation()
+        pipeline.update(photoID: photoID) { parts in
+            if let depth {
+                parts.depthBin = depth.0
+                parts.depthMeta = depth.1
+            }
+            guard let data else { return }
+            if photo.isRawPhoto {
+                parts.rawImage = data
+            } else {
+                parts.processedImage = data
+            }
         }
     }
 
@@ -810,64 +931,29 @@ extension PrecisionCameraController: AVCapturePhotoCaptureDelegate {
         didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings,
         error: Error?
     ) {
+        let photoID = resolvedSettings.uniqueID
         let problem = error.map { "Capture failed: \($0.localizedDescription)" }
-        sessionQueue.async { self.finishCapture(resolvedSettings.uniqueID, problem: problem) }
+        pipeline.noteAnswer(photoID: photoID)
+        // Behind this photo's encoding, so it finishes with all its files.
+        processingQueue.async { self.pipeline.finish(photoID: photoID, problem: problem) }
     }
 
-    private func finishCapture(_ photoID: Int64, problem: String?) {
-        guard photoID == pendingPhotoID else { return } // finished or timed out before
-        let callback = pendingCompletion
-        pendingCompletion = nil
-        pendingPhotoID = nil
-        DispatchQueue.main.async { self.isTakingPhoto = false }
-
-        let processed = pendingProcessedImageData
-        let raw = pendingRawImageData
-        let depthBin = pendingDepthBin
-        let depthMeta = pendingDepthMeta
-        let motionMeta = pendingMotionSnapshot?.toJSONString()
-        let cameraMeta = pendingCameraSnapshot?.toJSONString()
-
-        pendingProcessedImageData = nil
-        pendingRawImageData = nil
-        pendingDepthBin = nil
-        pendingDepthMeta = nil
-        pendingMotionSnapshot = nil
-        pendingCameraSnapshot = nil
-
-        if let problem {
-            DispatchQueue.main.async { self.lastStatus = problem }
-            callback?(nil)
-            return
-        }
-
+    private static func payload(from finished: CapturePipeline<CaptureSnapshot>.Finished) -> CapturedPhotoPayload? {
+        guard finished.problem == nil else { return nil }
+        let parts = finished.parts
         // Prefer the processed 48MP HEIC (compatible with OrbitScan Studio's upload allow-list);
         // fall back to RAW data only if no processed representation was delivered.
-        if let imageData = processed {
-            let payload = CapturedPhotoPayload(
-                imageData: imageData,
-                fileExtension: "heic",
-                mimeType: "image/heic",
-                depthBin: depthBin,
-                depthMeta: depthMeta,
-                motionMeta: motionMeta,
-                cameraMeta: cameraMeta
-            )
-            callback?(payload)
-        } else if let rawData = raw {
-            let payload = CapturedPhotoPayload(
-                imageData: rawData,
-                fileExtension: "dng",
-                mimeType: "image/x-adobe-dng",
-                depthBin: depthBin,
-                depthMeta: depthMeta,
-                motionMeta: motionMeta,
-                cameraMeta: cameraMeta
-            )
-            callback?(payload)
-        } else {
-            callback?(nil)
-        }
+        guard let imageData = parts.processedImage ?? parts.rawImage else { return nil }
+        let isProcessed = parts.processedImage != nil
+        return CapturedPhotoPayload(
+            imageData: imageData,
+            fileExtension: isProcessed ? "heic" : "dng",
+            mimeType: isProcessed ? "image/heic" : "image/x-adobe-dng",
+            depthBin: parts.depthBin,
+            depthMeta: parts.depthMeta,
+            motionMeta: finished.snapshot.motion.toJSONString(),
+            cameraMeta: finished.snapshot.camera.toJSONString()
+        )
     }
 }
 

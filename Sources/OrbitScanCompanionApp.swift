@@ -48,7 +48,6 @@ struct ContentView: View {
     @State private var apiToken = ""
 
     @State private var focusStackEnabled = false
-    @State private var localShotCounter = 0
     @State private var showConnectionSheet = false
     @State private var showQRScanner = false
     @State private var showManualControls = false
@@ -69,7 +68,16 @@ struct ContentView: View {
 
     /// Photos can be taken while Studio is away: they are saved here and sent later.
     private var canCapture: Bool {
-        !sessionId.isEmpty && !camera.isCapturingBracket && !camera.isTakingPhoto
+        !sessionId.isEmpty && !camera.isCapturingBracket && !camera.isShutterBusy
+    }
+
+    private var pipelineFull: Bool {
+        camera.inFlightCaptureCount >= PrecisionCameraController.maxInFlightCaptures
+    }
+
+    /// Photos taken but not on the Mac yet: still being saved, or waiting to be sent.
+    private var unsentCount: Int {
+        camera.inFlightCaptureCount + uploads.items.count
     }
 
     var body: some View {
@@ -135,8 +143,8 @@ struct ContentView: View {
                             Text("ON MAC")
                                 .font(.system(size: 9, weight: .bold))
                                 .foregroundColor(.cyan)
-                            if !uploads.items.isEmpty {
-                                Text("\(uploads.items.count) waiting")
+                            if unsentCount > 0 {
+                                Text("\(unsentCount) \(uploads.items.isEmpty ? "saving" : "waiting")")
                                     .font(.caption2.bold().monospacedDigit())
                                     .foregroundColor(uploads.blockedItems.isEmpty ? .orange : .red)
                             }
@@ -410,12 +418,7 @@ struct ContentView: View {
 
             // Center: Big Tactile Shutter Button
             Button {
-                camera.isTakingPhoto = true // now, so a quick second tap cannot count as a photo
-                localShotCounter += 1
-                let shotId = String(format: "shot_%03d", localShotCounter)
-                triggerShutterCapture(shotId: shotId, skewMs: 0, target: sync.captureTarget()) {
-                    localShotCounter -= 1 // no photo, so the next one gets this number
-                }
+                triggerShutterCapture(shotId: nil, skewMs: 0, target: sync.captureTarget())
             } label: {
                 ZStack {
                     Circle()
@@ -424,7 +427,7 @@ struct ContentView: View {
                     Circle()
                         .fill(canCapture ? Color.white : Color.gray.opacity(0.5))
                         .frame(width: 60, height: 60)
-                    if camera.isCapturingBracket || camera.isTakingPhoto {
+                    if camera.isCapturingBracket || pipelineFull {
                         ProgressView()
                             .tint(.black)
                     }
@@ -435,13 +438,9 @@ struct ContentView: View {
 
             Spacer()
 
-            // Right: Synchronized Studio / AutoRig Trigger
+            // Right: opens the Studio / AutoRig menu. It never takes a photo.
             Button {
-                if sync.isConnected {
-                    sync.triggerCapture(leadMs: 90)
-                } else {
-                    showConnectionSheet = true
-                }
+                showConnectionSheet = true
             } label: {
                 VStack(spacing: 2) {
                     Image(systemName: sync.isConnected ? "bolt.horizontal.circle.fill" : "wifi.exclamationmark")
@@ -454,6 +453,9 @@ struct ContentView: View {
                 .foregroundColor(sync.isConnected ? .green : .orange)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
             }
+            .accessibilityLabel(sync.isConnected
+                ? "Open Rig Sync and Studio Connection menu"
+                : "Pair with OrbitScan Studio")
         }
         .padding(.vertical, 6)
     }
@@ -482,42 +484,39 @@ struct ContentView: View {
         }
     }
 
-    private func triggerShutterCapture(
-        shotId: String,
-        skewMs: Double,
-        target: CaptureTarget,
-        onNoPhoto: (() -> Void)? = nil
-    ) {
+    /// `shotId` is Studio's name for a remote shot. Photos taken here get the camera's next number.
+    private func triggerShutterCapture(shotId: String?, skewMs: Double, target: CaptureTarget) {
         if focusStackEnabled {
-            camera.captureFocusBracket(started: photoStarted) { imgs in
+            camera.captureFocusBracket(shotId: shotId, started: photoStarted) { name, imgs in
+                guard let name, let first = imgs.first else {
+                    photoNotTaken()
+                    return
+                }
                 if imgs.count >= 2 {
-                    sync.uploadFocusBracket(images: imgs, shotId: shotId, target: target)
-                } else if let only = imgs.first {
+                    sync.uploadFocusBracket(images: imgs, shotId: name, target: target)
+                } else {
                     // Nothing to stack (fixed-focus camera, or the other shots failed): keep it as a normal photo.
                     let payload = CapturedPhotoPayload(
-                        imageData: only, fileExtension: "heic", mimeType: "image/heic",
+                        imageData: first, fileExtension: "heic", mimeType: "image/heic",
                         depthBin: nil, depthMeta: nil, motionMeta: nil, cameraMeta: nil
                     )
-                    sync.uploadCapture(payload: payload, shotId: shotId, skewMs: skewMs, target: target)
-                } else {
-                    photoNotTaken(onNoPhoto)
+                    sync.uploadCapture(payload: payload, shotId: name, skewMs: skewMs, target: target)
                 }
             }
         } else {
-            camera.captureFullResolutionPhoto(started: photoStarted) { payload in
-                guard let payload = payload else {
-                    photoNotTaken(onNoPhoto)
+            camera.captureFullResolutionPhoto(shotId: shotId, started: photoStarted) { name, payload in
+                guard let name, let payload else {
+                    photoNotTaken()
                     return
                 }
-                sync.uploadCapture(payload: payload, shotId: shotId, skewMs: skewMs, target: target)
+                sync.uploadCapture(payload: payload, shotId: name, skewMs: skewMs, target: target)
             }
         }
     }
 
     /// Say clearly that there is no photo.
-    private func photoNotTaken(_ onNoPhoto: (() -> Void)?) {
+    private func photoNotTaken() {
         DispatchQueue.main.async {
-            onNoPhoto?()
             UINotificationFeedbackGenerator().notificationOccurred(.error)
             sync.statusMessage = "Photo not taken. \(camera.lastStatus)"
         }

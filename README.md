@@ -93,6 +93,7 @@ xcodebuild \
 orbitscan-ios/
 ├── Sources/
 │   ├── OrbitScanCompanionApp.swift       # Main SwiftUI viewfinder, HUD, shutter & AutoRig sync dock
+│   ├── CapturePipeline.swift             # Overlapping photos: fast shutter, shot numbers, timeouts
 │   ├── PrecisionCameraController.swift   # 48MP HEIF/ProRAW, manual AE/AF/WB, LiDAR depth, CoreMotion
 │   ├── OrbitSyncManager.swift            # Auth, open-project following, uploads, WSS shutter, TOFU/SHA-256 TLS
 │   ├── StudioDiscoveryManager.swift      # Bonjour / mDNS auto-discovery via NWBrowser

@@ -34,7 +34,6 @@ final class StudioStore: ObservableObject {
     let sync: OrbitSyncManager
     private var watchers: Set<AnyCancellable> = []
     private var refreshWork: Task<Void, Never>?
-    private var pollWork: Task<Void, Never>?
     private let pictures = NSCache<NSString, UIImage>()
 
     init(sync: OrbitSyncManager) {
@@ -50,6 +49,7 @@ final class StudioStore: ObservableObject {
                 self?.cadJob = nil
                 Task { await self?.loadProjects() }
             }.store(in: &watchers)
+        Task { [weak self] in await self?.keepAsking() }
     }
 
     // MARK: - Keeping up to date
@@ -87,22 +87,16 @@ final class StudioStore: ObservableObject {
         }
     }
 
-    /// Ask again while something is running, in case a message was missed.
-    private func pollWhileWorking() {
-        let working = project?.build.status == .running || cadJob?.isActive == true
-        guard working else {
-            pollWork?.cancel()
-            pollWork = nil
-            return
-        }
-        guard pollWork == nil else { return }
-        pollWork = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(3))
-                guard !Task.isCancelled, let self else { return }
-                if self.project?.build.status == .running { await self.loadProject() }
-                if let id = self.cadJob?.id, self.cadJob?.isActive == true { await self.loadCadJob(id) }
-            }
+    /// Ask again often while something is running, in case a message was missed. Otherwise now and then:
+    /// Studio sends nothing when a project is deleted on the Mac.
+    private func keepAsking() async {
+        var round = 0
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(3))
+            round += 1
+            guard sync.isConnected, UIApplication.shared.applicationState == .active else { continue }
+            if project?.build.status == .running || round % 7 == 0 { await loadProject() }
+            if let job = cadJob, job.isActive || (job.status == .waitingForAgent && round % 7 == 0) { await loadCadJob(job.id) }
         }
     }
 
@@ -114,12 +108,21 @@ final class StudioStore: ObservableObject {
 
     func loadProject() async {
         let id = sync.sessionId
-        guard let path = Self.path(id), let data = try? await sync.request("GET", path),
-              let loaded = ProjectDetail(JSON(data: data)), id == sync.sessionId else { return }
+        guard let path = Self.path(id) else { return }
+        let data: Data
+        do {
+            data = try await sync.request("GET", path)
+        } catch OrbitSyncManager.StudioError.refused(404, _) {
+            // Deleted on the Mac. Ask what is open now.
+            if id == sync.sessionId { sync.rejoin() }
+            return
+        } catch {
+            return
+        }
+        guard let loaded = ProjectDetail(JSON(data: data)), id == sync.sessionId else { return }
         if project?.id != loaded.id { cadJob = nil }
         let finishedBuild = project?.id == loaded.id && project?.build.status == .running && loaded.build.status != .running
         if project != loaded { project = loaded }
-        pollWhileWorking()
         if finishedBuild {
             UINotificationFeedbackGenerator().notificationOccurred(loaded.build.status == .completed ? .success : .error)
             await loadProjects()
@@ -280,7 +283,6 @@ final class StudioStore: ObservableObject {
         cadSetup = CadSetup(status)
         let latest = status["recent_jobs"].array.compactMap(CadJob.init).first { $0.scanId == id }
         if cadJob != latest { cadJob = latest }
-        pollWhileWorking()
     }
 
     private func loadCadJob(_ id: String) async {
@@ -289,7 +291,6 @@ final class StudioStore: ObservableObject {
               let job = CadJob(JSON(data: data)), job.scanId == sync.sessionId else { return }
         let finished = cadJob?.isActive == true && !job.isActive
         if cadJob != job { cadJob = job }
-        pollWhileWorking()
         if finished {
             UINotificationFeedbackGenerator().notificationOccurred(job.status == .completed ? .success : .warning)
             await loadProject()
@@ -307,7 +308,6 @@ final class StudioStore: ObservableObject {
             if !notes.isEmpty { body["notes"] = notes }
             let data = try await self.sync.request("POST", "/api/cad-agent/run", body: body, timeout: 60)
             self.cadJob = CadJob(JSON(data: data)["job"]) ?? self.cadJob
-            self.pollWhileWorking()
         }
     }
 
@@ -322,7 +322,6 @@ final class StudioStore: ObservableObject {
             guard let id = self.cadJob.flatMap({ OrbitSyncManager.encodedSessionPathSegment($0.id) }) else { return }
             let data = try await self.sync.request("POST", "/api/cad-agent/jobs/\(id)/\(what)", body: body, timeout: 60)
             if let job = CadJob(JSON(data: data)["job"]) { self.cadJob = job }
-            self.pollWhileWorking()
         }
     }
 

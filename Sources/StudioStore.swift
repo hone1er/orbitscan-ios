@@ -23,6 +23,8 @@ final class StudioStore: ObservableObject {
     @Published private(set) var pipelines: [Pipeline] = []
     @Published private(set) var pipelinesLoaded = false
     @Published private var allRuns: [PipelineRun] = []
+    /// When this phone first saw each running pipeline in the state it is in.
+    private var lastNews: [String: (updated: String, at: Date)] = [:]
     /// What is being done right now, so its button can show it and cannot be pressed twice.
     @Published private(set) var busy: Set<Action> = []
     @Published var problem: String?
@@ -406,7 +408,13 @@ final class StudioStore: ObservableObject {
         show(allRuns.contains { $0.id == id } ? allRuns.map { $0.id == id ? run : $0 } : [run] + allRuns)
     }
 
-    private func show(_ runs: [PipelineRun]) {
+    private func show(_ fresh: [PipelineRun]) {
+        let now = Date()
+        let runs = fresh.map { run -> PipelineRun in
+            guard run.isActive, let news = lastNews[run.id], news.updated == run.updated else { return run }
+            return now.timeIntervalSince(news.at) > PipelineRun.longestSilence ? run.cutOff : run
+        }
+        for run in fresh where lastNews[run.id]?.updated != run.updated { lastNews[run.id] = (run.updated, now) }
         guard runs != allRuns else { return }
         let wasActive = Set(allRuns.filter(\.isActive).map(\.id))
         let stopped = runs.first { wasActive.contains($0.id) && !$0.isActive }

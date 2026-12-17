@@ -28,6 +28,7 @@ struct ProjectView: View {
                         SizeSection(store: store, project: project, model: model)
                         ImproveSection(store: store, project: project)
                         ShareSection(store: store, project: project, model: model)
+                        PipelineSection(store: store)
                     }
                 }
                 .navigationTitle(project.name)
@@ -468,6 +469,35 @@ private struct ShareSection: View {
             if let url = await store.fileToShare(path, name: SharedFile.name(for: project.name, fileExtension)) {
                 shared = SharedFile(url: url)
             }
+        }
+    }
+}
+
+// MARK: - Pipelines
+
+private struct PipelineSection: View {
+    @ObservedObject var store: StudioStore
+
+    var body: some View {
+        Section {
+            NavigationLink(value: Screen.pipelines) {
+                Label {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Pipelines")
+                        if let run = store.runs.first {
+                            Text("\(run.name): \(run.title)")
+                                .font(.subheadline)
+                                .foregroundStyle(run.status == .needsAnswer ? Color.orange : Color.secondary)
+                        }
+                    }
+                } icon: {
+                    Image(systemName: "arrow.triangle.branch")
+                }
+            }
+        } header: {
+            Text("Run Extensions, Optional")
+        } footer: {
+            Text("A pipeline hands the model to one extension after another, for example a printability check, a cost quote and the slicer on your Mac.")
         }
     }
 }

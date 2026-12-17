@@ -15,7 +15,8 @@ struct OrbitScanCompanionApp: App {
 
 /// The screens behind the project list.
 enum Screen: Hashable {
-    case project, photos, model, cad
+    case project, photos, model, cad, pipelines
+    case pipeline(String), run(String)
 }
 
 /// Everything that lives as long as the app does. Created once, so the upload queue on disk has exactly one owner
@@ -131,6 +132,10 @@ struct RootView: View {
                             case .photos: PhotosView(store: app.store)
                             case .model: ModelScreen(store: app.store)
                             case .cad: CadView(store: app.store)
+                            case .pipelines: PipelinesView(store: app.store)
+                            case .pipeline(let id):
+                                PipelineView(store: app.store, id: id) { app.path.append(.run($0)) }
+                            case .run(let id): PipelineRunView(store: app.store, id: id)
                             }
                         }
                 }

@@ -29,8 +29,9 @@ See [LICENSE](LICENSE) for the complete verbatim MPL-2.0 text.
 4. **Size:** comes from the calibration mat, or from one measurement you enter.
 5. **Improve (optional):** clean up the surface, or rebuild the scan as an editable CAD model and ask for changes.
 6. **Print and share:** check that the part fits your printer, then send the STL or STEP file to your printer's app, Files or AirDrop.
+7. **Pipelines (optional):** run Studio's extensions one after another, for example a printability check, a cost quote and the slicer on your Mac. Change settings for a run, follow each step, approve or reject when one asks, and open the files they make.
 
-**Still done in Studio on the Mac:** choosing the AI and CAD app, entering AI keys, allowing Studio to run programs, setting up and moving a motorized rig, and extensions. The app has no slicer of its own.
+**Still done in Studio on the Mac:** choosing the AI and CAD app, entering AI keys, allowing Studio to run programs, setting up and moving a motorized rig, and adding or starting extensions and designing your own pipelines. The app has no slicer of its own.
 
 ---
 
@@ -111,6 +112,8 @@ orbitscan-ios/
 │   ├── PhotosView.swift                  # Photo grid, import from the Photos app
 │   ├── ModelScreen.swift                 # 3D viewer and measuring
 │   ├── CadView.swift                     # CAD rebuild: start, follow, answer, ask for changes
+│   ├── PipelinesView.swift               # Extension pipelines: start, settings, follow, approve, files
+│   ├── PipelineModels.swift              # Extensions, pipelines and their runs
 │   ├── ZoomablePicture.swift             # Pinch to zoom
 │   ├── StudioStore.swift                 # Project state and every request to Studio
 │   ├── StudioModels.swift                # Studio's replies, and what to do next

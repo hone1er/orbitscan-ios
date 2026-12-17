@@ -139,6 +139,7 @@ struct RootView: View {
         }
         .animation(.easeInOut(duration: 0.25), value: app.cameraIsOpen)
         .studioSheets(app.link, discovery: app.discovery)
+        .modifier(PhotoProblemAlert(sync: app.sync))
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .active:
@@ -164,5 +165,22 @@ private struct ProblemAlert: ViewModifier {
         } message: {
             Text(store.problem ?? "")
         }
+    }
+}
+
+/// On every screen: a photo from the library can fail to save while the camera is closed.
+private struct PhotoProblemAlert: ViewModifier {
+    @ObservedObject var sync: OrbitSyncManager
+
+    func body(content: Content) -> some View {
+        content
+            .alert(
+                "Photo problem",
+                isPresented: Binding(get: { sync.captureProblem != nil }, set: { if !$0 { sync.captureProblem = nil } })
+            ) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(sync.captureProblem ?? "")
+            }
     }
 }

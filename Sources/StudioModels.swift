@@ -211,6 +211,8 @@ struct ProjectDetail: Equatable {
     let bestSize: PartSize?
     /// The CAD rebuild that fits the scan as it is now. Resizing or building again makes an earlier one useless.
     let acceptedCadJobId: String?
+    /// Its editable file. It stays when a later attempt fails.
+    let stepPath: String?
     /// Changes whenever a model file may have changed, so a stale one is never shown or shared.
     let modelVersion: String
 
@@ -253,7 +255,12 @@ struct ProjectDetail: Equatable {
         }
         self.files = files
         bestSize = PartSize(handoff["dimensions_mm"]) ?? model?.size
-        acceptedCadJobId = json["cad_rebuild"]["promoted"].bool ? json["cad_rebuild"]["job_id"].string : nil
+        let rebuild = json["cad_rebuild"]
+        acceptedCadJobId = rebuild["promoted"].bool ? rebuild["job_id"].string : nil
+        // A list of names, or names with paths when an outside agent made it.
+        let copied = rebuild["promoted_files"]
+        let hasStep = copied["rebuilt_cad_mm.step"].exists || copied.array.contains { $0.string == "rebuilt_cad_mm.step" }
+        stepPath = rebuild["promoted"].bool && hasStep ? base + "rebuilt_cad_mm.step" : nil
 
         let parts = ["metrology", "cad_cleanup", "dual_pass_stitch", "cad_rebuild"].map { key -> String in
             guard let raw = json[key].raw as? [String: Any],
@@ -266,7 +273,7 @@ struct ProjectDetail: Equatable {
     static func == (a: ProjectDetail, b: ProjectDetail) -> Bool {
         a.id == b.id && a.name == b.name && a.photos == b.photos && a.build == b.build && a.model == b.model
             && a.coverage == b.coverage && a.files == b.files && a.bestFile == b.bestFile
-            && a.acceptedCadJobId == b.acceptedCadJobId && a.modelVersion == b.modelVersion && a.matPreset == b.matPreset
+            && a.acceptedCadJobId == b.acceptedCadJobId && a.stepPath == b.stepPath && a.modelVersion == b.modelVersion && a.matPreset == b.matPreset
     }
 
     private static func stableHash(_ data: Data) -> String {

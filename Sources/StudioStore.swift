@@ -34,6 +34,8 @@ final class StudioStore: ObservableObject {
     let sync: OrbitSyncManager
     private var watchers: Set<AnyCancellable> = []
     private var refreshWork: Task<Void, Never>?
+    /// About two million triangles. Showing more could make iOS close the app.
+    private static let largestModel = 100 * 1024 * 1024
     private let pictures = NSCache<NSString, UIImage>()
 
     init(sync: OrbitSyncManager) {
@@ -51,6 +53,9 @@ final class StudioStore: ObservableObject {
             }.store(in: &watchers)
         Task { [weak self] in await self?.keepAsking() }
     }
+
+    /// The name of the last open project, for taking photos while Studio is away.
+    static let lastNameKey = "orbitscan.lastProjectName"
 
     // MARK: - Keeping up to date
 
@@ -123,6 +128,7 @@ final class StudioStore: ObservableObject {
         if project?.id != loaded.id { cadJob = nil }
         let finishedBuild = project?.id == loaded.id && project?.build.status == .running && loaded.build.status != .running
         if project != loaded { project = loaded }
+        UserDefaults.standard.set(loaded.name, forKey: Self.lastNameKey)
         if finishedBuild {
             UINotificationFeedbackGenerator().notificationOccurred(loaded.build.status == .completed ? .success : .error)
             await loadProjects()
@@ -349,7 +355,10 @@ final class StudioStore: ObservableObject {
     func openInSlicerOnMac() async -> Bool {
         await run(.share) {
             guard let path = self.openPath else { return }
-            _ = try await self.sync.request("POST", path + "/open-in-slicer", timeout: 60)
+            let reply = JSON(data: try await self.sync.request("POST", path + "/open-in-slicer", timeout: 60))
+            guard reply["launched"].bool else {
+                throw OrbitSyncManager.StudioError.refused(0, reply["message"].string ?? "The slicer did not open on your Mac.")
+            }
         }
     }
 
@@ -370,6 +379,10 @@ final class StudioStore: ObservableObject {
     func mesh(_ path: String) async throws -> STLMesh {
         let file = try await sync.download(path)
         defer { try? FileManager.default.removeItem(at: file) }
+        let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        guard size <= Self.largestModel else {
+            throw OrbitSyncManager.StudioError.refused(0, "This model is too large to show on a phone. You can still share it, or build it again with less detail.")
+        }
         return try await Task.detached(priority: .userInitiated) {
             try STLMesh(data: Data(contentsOf: file, options: .mappedIfSafe))
         }.value

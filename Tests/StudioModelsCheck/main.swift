@@ -63,6 +63,13 @@ let accepted = project(extra: #""metrology":{"calibrated":true,\#(dims)},"cad_re
 check(job("completed", cadFiles).isUsable(in: accepted), "an accepted CAD model can be shared")
 check(!job("completed", cadFiles).isUsable(in: sized), "after a resize the old CAD file is not offered")
 check(!job("failed").isUsable(in: accepted), "a failed job is not offered")
+func rebuilt(_ files: String) -> String? {
+    project(extra: #""metrology":{"calibrated":true,\#(dims)},"cad_rebuild":{"promoted":true,"job_id":"cad_0","promoted_files":\#(files)}"#).stepPath
+}
+let step = "/api/sessions/scan_1/artifacts/rebuilt_cad_mm.step"
+check(rebuilt(#"["rebuilt_cad_mm.step"]"#) == step, "the accepted STEP file is found")
+check(rebuilt(#"{"rebuilt_cad_mm.step":"/x"}"#) == step, "also when an outside agent made it")
+check(rebuilt("[]") == nil, "no STEP file, none offered")
 for state in ["running", "queued", "waiting_input"] { check(job(state).isActive, "\(state) keeps being followed") }
 for state in ["completed", "failed", "cancelled", "interrupted", "handoff_ready", "something_new"] {
     check(!job(state).isActive && !job(state).title.isEmpty, "\(state) ends the waiting and has a title")

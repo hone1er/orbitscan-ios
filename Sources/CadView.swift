@@ -146,7 +146,7 @@ struct CadView: View {
         if job.isUsable(in: store.project) {
             Section {
                 NavigationLink(value: Screen.model) { Label("View 3D Model", systemImage: "rotate.3d") }
-                if let path = job.file("rebuilt_cad_mm.step") {
+                if let path = store.project?.stepPath {
                     Button { share(path, "step") } label: { Label("Share Editable CAD (STEP)", systemImage: "square.and.arrow.up") }
                         .disabled(store.busy.contains(.share))
                 }

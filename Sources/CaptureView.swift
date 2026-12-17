@@ -222,14 +222,6 @@ struct CaptureView: View {
         .sheet(isPresented: $showUploads) {
             PendingUploadsSheet(sync: sync, uploads: uploads)
         }
-        .alert(
-            "Photo problem",
-            isPresented: Binding(get: { sync.captureProblem != nil }, set: { if !$0 { sync.captureProblem = nil } })
-        ) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(sync.captureProblem ?? "")
-        }
         .onChange(of: sync.liveViewEnabled, initial: true) { _, enabled in camera.setLiveView(enabled: enabled) }
         .onChange(of: uploads.isSending) { _, sending in camera.setLiveViewSlowed(sending) }
         .onChange(of: camera.lastResolution, initial: true) { _, resolution in sync.sendStatus(resolution: resolution) }

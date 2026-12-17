@@ -14,6 +14,7 @@ struct ProjectsView: View {
     @State private var renaming: ProjectSummary?
     @State private var newName = ""
     @State private var deleting: ProjectSummary?
+    @AppStorage(StudioStore.lastNameKey) private var lastName = ""
 
     var body: some View {
         Group {
@@ -66,7 +67,12 @@ struct ProjectsView: View {
     private var list: some View {
         List {
             if !sync.studioReady {
-                Section { ReconnectRow(sync: sync, link: link) }
+                Section {
+                    ReconnectRow(sync: sync, link: link)
+                    if canShootOffline { offlineCamera }
+                } footer: {
+                    if canShootOffline { Text(offlineNote) }
+                }
             }
             if !uploads.items.isEmpty {
                 Section {
@@ -98,6 +104,17 @@ struct ProjectsView: View {
         .refreshable { await store.refreshAll() }
     }
 
+    /// Photos can be taken before Studio is back, for the project that was open last.
+    private var canShootOffline: Bool { !sync.sessionId.isEmpty }
+
+    private var offlineCamera: some View {
+        Button { app.openCamera() } label: { Label("Take Photos Now", systemImage: "camera.fill") }
+    }
+
+    private var offlineNote: String {
+        "Photos go to \(lastName.isEmpty ? "the last open project" : "“\(lastName)”"), and are sent when Studio is back."
+    }
+
     private var notConnected: some View {
         ContentUnavailableView {
             Label(sync.wantsConnection ? "Looking for Studio…" : "Connect to your Mac", systemImage: "desktopcomputer")
@@ -105,7 +122,9 @@ struct ProjectsView: View {
             Text(sync.wantsConnection
                  ? sync.statusMessage
                  : "OrbitScan Studio on your Mac builds the 3D models. Connect once, then do everything from here.")
+            if canShootOffline { Text(offlineNote) }
         } actions: {
+            if canShootOffline { offlineCamera.buttonStyle(.bordered) }
             Button("Scan Studio's QR Code") { link.sheet = .scanner }.buttonStyle(.borderedProminent)
             Button("Connect Another Way") { link.sheet = .connection }
         }

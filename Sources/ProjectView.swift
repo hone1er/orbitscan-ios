@@ -413,7 +413,6 @@ private struct ShareSection: View {
     @State private var shared: SharedFile?
     @State private var openedOnMac = false
 
-    private var stepPath: String? { store.cadJob.flatMap { $0.isUsable(in: project) ? $0.file("rebuilt_cad_mm.step") : nil } }
     private var isBusy: Bool { store.busy.contains(.share) }
     private var canShare: Bool { model.hasRealSize && project.bestFile != nil && project.build.status != .running }
 
@@ -442,7 +441,7 @@ private struct ShareSection: View {
             .stepButton(isNext: NextStep.of(project) == .useModel)
             .disabled(!canShare || isBusy)
             .sheet(item: $shared) { ActivitySheet(url: $0.url).presentationDetents([.medium, .large]) }
-            if let stepPath {
+            if let stepPath = project.stepPath {
                 Button { share(stepPath, "step") } label: { Label("Share Editable CAD (STEP)", systemImage: "square.and.pencil") }
                     .disabled(!canShare || isBusy)
             }

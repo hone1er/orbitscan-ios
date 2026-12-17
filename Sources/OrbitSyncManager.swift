@@ -676,7 +676,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
                         self.setProject(id)
                         self.checkScanThenOpenSocket(base: base, attempt: attempt)
                     } else {
-                        self.waitForProject()
+                        self.waitForProject(base: base, attempt: attempt)
                     }
                 case 404: // Studio from before projects: stay with the scan from the QR code
                     self.checkScanThenOpenSocket(base: base, attempt: attempt)
@@ -687,18 +687,20 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     }
 
     /// Connected, but there is nothing to join yet. The user opens or starts a project in the app.
-    private func waitForProject() {
+    private func waitForProject(base: String, attempt: Int) {
         failedAttempts = 0
-        needsProject = true
-        studioScanName = nil
-        sessionFrameCount = 0
+        if !needsProject {
+            needsProject = true
+            studioScanName = nil
+            sessionFrameCount = 0
+            statusMessage = "Connected. No project is open."
+        }
         if !sessionId.isEmpty {
             sessionId = ""
             onProjectChange?("")
         }
-        statusMessage = "Connected. No project is open."
         // Keep looking: one may be opened on the Mac, or Studio may go away.
-        let check = DispatchWorkItem { [weak self] in self?.startAttempt() }
+        let check = DispatchWorkItem { [weak self] in self?.joinOpenProject(base: base, attempt: attempt) }
         reconnectWork = check
         DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: check)
     }
@@ -751,7 +753,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     private func checkScanThenOpenSocket(base: String, attempt: Int) {
         guard let session = Self.encodedSessionPathSegment(sessionId),
               let url = URL(string: "\(base)/api/sessions/\(session)") else {
-            waitForProject()
+            waitForProject(base: base, attempt: attempt)
             return
         }
         var request = URLRequest(url: url)
@@ -762,7 +764,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
                 guard let self, self.connectionAttempt == attempt else { return }
                 switch (response as? HTTPURLResponse)?.statusCode {
                 case 200: self.openSocket(base: base, session: session)
-                case 404: self.waitForProject()
+                case 404: self.waitForProject(base: base, attempt: attempt)
                 default: self.connectionLost()
                 }
             }

@@ -27,11 +27,11 @@ See [LICENSE](LICENSE) for the complete verbatim MPL-2.0 text.
 2. **Photos:** take them with the built-in camera, which says what to photograph next and warns about blurry ones, or add them from the Photos app.
 3. **3D model:** choose a quality, build it on the Mac, and follow the progress. Turn the result around and measure between two points.
 4. **Size:** comes from the calibration mat, or from one measurement you enter.
-5. **Improve (optional):** clean up the surface, or rebuild the scan as an editable CAD model and ask for changes.
+5. **Improve (optional):** clean up the surface, or rebuild the scan as an editable CAD model. Choose the AI, its model and the CAD app, and ask for changes.
 6. **Print and share:** check that the part fits your printer, then send the STL or STEP file to your printer's app, Files or AirDrop.
 7. **Pipelines (optional):** run Studio's extensions one after another, for example a printability check, a cost quote and the slicer on your Mac. Change settings for a run, follow each step, approve or reject when one asks, and open the files they make.
 
-**Still done in Studio on the Mac:** choosing the AI and CAD app, entering AI keys, allowing Studio to run programs, setting up and moving a motorized rig, and adding or starting extensions and designing your own pipelines. The app has no slicer of its own.
+**Still done in Studio on the Mac:** installing AIs and CAD apps, allowing Studio to run programs, setting up and moving a motorized rig, and adding or starting extensions and designing your own pipelines. The app has no slicer of its own.
 
 ---
 

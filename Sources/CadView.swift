@@ -6,6 +6,13 @@ struct CadView: View {
     @ObservedObject var store: StudioStore
 
     @AppStorage("orbitscan.material") private var material = "PETG"
+    // The choice made on this phone. Empty follows Studio.
+    @AppStorage("orbitscan.cadProvider") private var providerId = ""
+    @AppStorage("orbitscan.cadModel") private var model = ""
+    @AppStorage("orbitscan.cadApp") private var cadAppId = ""
+    @State private var addingKey = false
+    @State private var typingModel = false
+    @State private var typedModel = ""
     @State private var notes = ""
     @State private var message = ""
     @State private var confirmCancel = false
@@ -26,8 +33,23 @@ struct CadView: View {
         }
         .navigationTitle("Rebuild as CAD")
         .navigationBarTitleDisplayMode(.inline)
-        .task { await store.loadCad() }
-        .refreshable { await store.loadCad() }
+        .task {
+            await store.loadCad()
+            await store.loadLocalModels()
+        }
+        .refreshable { await store.loadLocalModels() }
+        .sheet(isPresented: $addingKey) {
+            if let setup = store.cadSetup {
+                CadKeySheet(store: store, setup: setup, plan: setup.plan(choice), onSaved: followStudio)
+            }
+        }
+        .alert("Another Model", isPresented: $typingModel) {
+            TextField("Name", text: $typedModel).textInputAutocapitalization(.never).autocorrectionDisabled()
+            Button("Use") { choose(model: typedModel.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Type the model's name exactly as the AI's maker writes it.")
+        }
         .sheet(item: $shared) { ActivitySheet(url: $0.url).presentationDetents([.medium, .large]) }
         .sheet(item: $zoomed) { PictureSheet(store: store, picture: $0) }
         .confirmationDialog("Stop the rebuild?", isPresented: $confirmCancel, titleVisibility: .visible) {
@@ -40,16 +62,8 @@ struct CadView: View {
     @ViewBuilder
     private var startSections: some View {
         if let setup = store.cadSetup {
-            Section {
-                if let problem = setup.problem {
-                    Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                } else {
-                    LabeledContent("AI", value: setup.model.isEmpty ? setup.providerName : "\(setup.providerName), \(setup.model)")
-                    LabeledContent("CAD app", value: setup.cadName)
-                }
-            } footer: {
-                if setup.problem == nil { Text(privacyNote(setup)) }
-            }
+            let plan = setup.plan(choice)
+            aiSection(setup, plan)
             Section {
                 Picker("Material", selection: $material) {
                     ForEach(Self.materials, id: \.self) { Text($0) }
@@ -60,7 +74,7 @@ struct CadView: View {
                 if !hasRealSize { Text("Set the real size of the model first. The CAD model is built to exact dimensions.") }
             }
             Section {
-                Button(action: start) {
+                Button { start(plan) } label: {
                     HStack {
                         if isBusy { ProgressView() }
                         Text("Start the Rebuild")
@@ -68,7 +82,7 @@ struct CadView: View {
                     .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent).controlSize(.large)
-                .disabled(setup.problem != nil || !hasRealSize || isBusy)
+                .disabled(plan.problem != nil || !hasRealSize || isBusy)
                 if startingOver { Button("Back to the Last Result") { startingOver = false } }
             }
         } else {
@@ -82,15 +96,92 @@ struct CadView: View {
 
     private var hasRealSize: Bool { store.project?.model?.hasRealSize ?? false }
 
-    private func privacyNote(_ setup: CadSetup) -> String {
-        if setup.waitsForAgent { return "Studio prepares everything, then waits for an AI agent that you start on your Mac." }
-        if setup.isLocal { return "Runs on your Mac. Nothing about the scan is sent anywhere." }
-        return "Pictures and measurements of the scan are sent to \(setup.providerName). It may charge your account for this."
+    private var choice: CadSetup.Choice { .init(provider: providerId, model: model, cadApp: cadAppId) }
+
+    private func followStudio() {
+        providerId = ""
+        model = ""
+        cadAppId = ""
     }
 
-    private func start() {
+    /// Remember which AI it belongs to: Studio may be set to another one later.
+    private func choose(model: String? = nil, cadApp: String? = nil) {
+        providerId = store.cadSetup?.plan(choice).provider?.id ?? ""
+        if let model { self.model = model }
+        if let cadApp { cadAppId = cadApp }
+    }
+
+    private func aiSection(_ setup: CadSetup, _ plan: CadPlan) -> some View {
+        Section {
+            Picker("AI", selection: Binding(
+                get: { plan.provider?.id ?? "" },
+                set: { id in
+                    followStudio()
+                    if id != setup.saved?.provider { providerId = id }
+                }
+            )) {
+                if plan.provider == nil { Text("Choose").tag("") }
+                ForEach(setup.providers) { Text($0.name).tag($0.id) }
+            }
+            .pickerStyle(.navigationLink)
+            if let provider = plan.provider, !plan.waitsForAgent {
+                modelPicker(setup.models(of: provider), plan)
+                cadAppPicker(setup.cadApps(for: provider), plan)
+            }
+            if let problem = plan.problem {
+                Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            }
+            if plan.needsKey { Button("Add the API Key") { addingKey = true } }
+        } footer: {
+            VStack(alignment: .leading, spacing: 6) {
+                if plan.problem == nil { Text(privacyNote(plan)) }
+                if let saved = setup.saved, plan.provider?.id != saved.provider,
+                   let name = setup.providers.first(where: { $0.id == saved.provider })?.name {
+                    Text("Only for rebuilds you start on this iPhone. Studio itself stays set to \(name).")
+                }
+            }
+        }
+    }
+
+    private func modelPicker(_ models: [String], _ plan: CadPlan) -> some View {
+        Picker("Model", selection: Binding(
+            get: { plan.model },
+            set: { name in
+                if name == Self.otherModel {
+                    typedModel = ""
+                    typingModel = true
+                } else {
+                    choose(model: name)
+                }
+            }
+        )) {
+            if !models.contains(plan.model) { Text(plan.model).tag(plan.model) }
+            ForEach(models, id: \.self) { Text($0).tag($0) }
+            Text("Another Model…").tag(Self.otherModel)
+        }
+        .pickerStyle(.navigationLink)
+    }
+
+    private static let otherModel = "\u{0}other"
+
+    private func cadAppPicker(_ apps: [CadSetup.CadApp], _ plan: CadPlan) -> some View {
+        Picker("CAD app", selection: Binding(get: { plan.cadApp?.id ?? "" }, set: { choose(cadApp: $0) })) {
+            if let app = plan.cadApp, !apps.contains(app) { Text(app.name).tag(app.id) }
+            if plan.cadApp == nil { Text("None").tag("") }
+            ForEach(apps) { Text($0.name).tag($0.id) }
+        }
+        .pickerStyle(.navigationLink)
+    }
+
+    private func privacyNote(_ plan: CadPlan) -> String {
+        if plan.waitsForAgent { return "Studio prepares everything, then waits for an AI agent that you start on your Mac." }
+        if plan.isLocal { return "Runs on your Mac. Nothing about the scan is sent anywhere." }
+        return "Pictures and measurements of the scan are sent to \(plan.provider?.name ?? "the AI"). It may charge your account for this."
+    }
+
+    private func start(_ plan: CadPlan) {
         Task {
-            if await store.startCad(material: material, notes: notes.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            if await store.startCad(plan, material: material, notes: notes.trimmingCharacters(in: .whitespacesAndNewlines)) {
                 startingOver = false
             }
         }
@@ -220,6 +311,67 @@ struct CadView: View {
         case .completed: return .green
         case .failed, .interrupted, .waitingForReply: return .orange
         default: return .primary
+        }
+    }
+}
+
+/// Hands a key to Studio. The app does not keep it.
+private struct CadKeySheet: View {
+    @ObservedObject var store: StudioStore
+    let setup: CadSetup
+    let plan: CadPlan
+    let onSaved: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var key = ""
+    @FocusState private var typing: Bool
+
+    private var cleaned: String { key.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var isBusy: Bool { store.busy.contains(.cadKey) }
+    private var name: String { plan.provider?.name ?? "the AI" }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    SecureField("API key", text: $key)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .focused($typing)
+                    PasteButton(payloadType: String.self) { key = $0.first ?? "" }
+                } header: {
+                    Text(name).textCase(nil)
+                } footer: {
+                    Text("The key is sent to Studio on your Mac and kept there, not on this iPhone. Studio will be set to \(name).")
+                }
+                if let lost {
+                    Label("Studio keeps one key at a time. This removes the one for \(lost).", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                }
+            }
+            .navigationTitle("API Key")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    if isBusy { ProgressView() } else { Button("Save", action: save).disabled(cleaned.isEmpty) }
+                }
+            }
+            .interactiveDismissDisabled(isBusy)
+            .onAppear { typing = true }
+        }
+    }
+
+    /// The AI whose key would be replaced.
+    private var lost: String? {
+        guard setup.hasKey, let saved = setup.saved, saved.provider != plan.provider?.id else { return nil }
+        return setup.providers.first { $0.id == saved.provider }?.name
+    }
+
+    private func save() {
+        Task {
+            if await store.saveKey(cleaned, for: plan) { onSaved() }
+            dismiss()
         }
     }
 }

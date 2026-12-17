@@ -60,15 +60,16 @@ struct PipelinesView: View {
 private struct RunRow: View {
     let run: PipelineRun
 
+    private var subtitle: String {
+        guard let date = run.createdAt else { return run.title }
+        return run.title + ", " + date.formatted(.dateTime.month().day().hour().minute())
+    }
+
     var body: some View {
         Label {
             VStack(alignment: .leading, spacing: 2) {
                 Text(run.name)
-                HStack(spacing: 4) {
-                    Text(run.title)
-                    if let date = run.createdAt { Text(date, format: .dateTime.month().day().hour().minute()) }
-                }
-                .font(.subheadline).foregroundStyle(.secondary)
+                Text(subtitle).font(.subheadline).foregroundStyle(.secondary)
             }
         } icon: {
             if run.isActive { ProgressView() } else { Image(systemName: run.status.icon).foregroundStyle(run.status.color) }
@@ -195,6 +196,7 @@ private struct StepSettings: View {
 private struct FieldRow: View {
     let field: ExtensionField
     @Binding var value: FieldValue?
+    @FocusState private var typing: Bool
 
     private var text: Binding<String> {
         Binding(get: { value?.text ?? "" }, set: { value = .text($0) })
@@ -217,13 +219,19 @@ private struct FieldRow: View {
             }
             .pickerStyle(.navigationLink)
         case .number:
-            LabeledContent(field.label) {
+            HStack {
+                Text(field.label).accessibilityHidden(true)
+                Spacer()
                 TextField("Number", text: text)
                     .keyboardType(.numbersAndPunctuation)
                     .multilineTextAlignment(.trailing)
+                    .foregroundStyle(.secondary)
                     .frame(maxWidth: 110)
+                    .focused($typing)
                     .accessibilityLabel(field.label)
             }
+            .contentShape(Rectangle())
+            .onTapGesture { typing = true }
         case .text, .longText:
             VStack(alignment: .leading, spacing: 4) {
                 Text(field.label).font(.subheadline).foregroundStyle(.secondary)

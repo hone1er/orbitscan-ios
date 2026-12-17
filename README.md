@@ -1,6 +1,6 @@
 # OrbitScan iOS Companion (`orbitscan-ios`)
 
-Native SwiftUI camera companion for **[OrbitScan Studio](https://github.com/hone1er/orbitscan-studio)** — unlocking full **48MP HEIF / Apple ProRAW** capture, **manual ISO/shutter/focus/white-balance locking**, **LiDAR / TrueDepth depth maps**, **CoreMotion gravity/pitch/roll telemetry**, and **sub-millisecond synchronized remote shutter** over local Wi-Fi.
+Native SwiftUI app for **[OrbitScan Studio](https://github.com/hone1er/orbitscan-studio)**. Run a whole 3D scan from your iPhone, from the first photo to a printable file, while your Mac does the heavy work. Its camera unlocks full **48MP HEIF / Apple ProRAW** capture, **manual ISO/shutter/focus/white-balance locking**, **LiDAR / TrueDepth depth maps**, **CoreMotion gravity/pitch/roll telemetry**, and **sub-millisecond synchronized remote shutter** over local Wi-Fi.
 
 > [!NOTE]
 > **Active Beta / Work in Progress:** `orbitscan-ios` is under active development. Build and syntax checks run in CI, and the app is designed to be compiled via Xcode / XcodeGen onto your own iPhone. If you want zero-install scanning right away, OrbitScan Studio also includes a built-in Mobile Safari capture page at `https://<your-mac>.local:8443/phone`.
@@ -21,6 +21,19 @@ See [LICENSE](LICENSE) for the complete verbatim MPL-2.0 text.
 
 ---
 
+## The Whole Workflow on the Phone
+
+1. **Projects:** start, open, rename and delete them.
+2. **Photos:** take them with the built-in camera, which says what to photograph next and warns about blurry ones, or add them from the Photos app.
+3. **3D model:** choose a quality, build it on the Mac, and follow the progress. Turn the result around and measure between two points.
+4. **Size:** comes from the calibration mat, or from one measurement you enter.
+5. **Improve (optional):** clean up the surface, or rebuild the scan as an editable CAD model and ask for changes.
+6. **Print and share:** check that the part fits your printer, then send the STL or STEP file to your printer's app, Files or AirDrop.
+
+**Still done in Studio on the Mac:** choosing the AI and CAD app, entering AI keys, allowing Studio to run programs, setting up and moving a motorized rig, and extensions. The app has no slicer of its own.
+
+---
+
 ## Native iOS Capabilities
 
 - **48MP HEIF & Apple ProRAW Pipeline:** Captures full native sensor resolution (`AVCapturePhotoOutput.maxPhotoDimensions`) — bypassing Mobile Safari's lower web-camera caps. When Apple ProRAW is enabled on Pro models, the app captures through the ProRAW pipeline and uploads the paired 48MP HEIC for direct OrbitScan Studio compatibility.
@@ -29,11 +42,11 @@ See [LICENSE](LICENSE) for the complete verbatim MPL-2.0 text.
 - **Photos Are Never Lost:** Every photo is saved on the iPhone first and deleted only after Studio confirms it. If Wi-Fi drops, the cable is unplugged, or Studio restarts, you can keep shooting; the app reconnects by itself and sends what is waiting, without duplicates.
 - **Live View (optional):** Switch it on in Studio or on the iPhone to see a small, low-resolution preview on your Mac while framing. Photos are still taken at full quality.
 - **CoreMotion Orientation Telemetry & Bubble Level:** Records live gravity vector, pitch, roll, yaw, and downward tilt elevation (`CMMotionManager`) alongside every frame upload for accurate photogrammetry alignment.
-- **Follows the open project:** photos go to whichever project is open in Studio. Open another one on the Mac and the phone moves along; photos already taken stay with the project they were taken for.
+- **Follows the open project:** photos go to whichever project is open in Studio. Open another one, on the Mac or the phone, and both move along; photos already taken stay with the project they were taken for.
 - **3× Macro Focus Bracketing:** Steps optical focus across near / mid / far planes and uploads directly to Studio's `/api/sessions/{id}/upload-focus-bracket` focus-stacking pipeline.
 - **3-Way Studio Pairing:**
   1. **QR Code Scanner** (`AVCaptureMetadataOutput` reading Studio's Connect QR or permanent Bench QR sticker, enforcing `https://` local-LAN hosts with explicit user confirmation before switching hosts or pins)
-  2. **Manual LAN URL** (works immediately with `.local` mDNS hostnames or LAN IPs; supports `POST /api/auth/session` when `ORBITSCAN_API_TOKEN` is enabled)
+  2. **Manual LAN URL** (works immediately with `.local` mDNS hostnames or LAN IPs; the app asks for the API token when `ORBITSCAN_API_TOKEN` is enabled, and can keep it in the Keychain)
   3. **Bonjour / mDNS Browser** (`NWBrowser` for `_orbitscan._tcp` and `_https._tcp` — ready for Bonjour-advertising Studio servers on local Wi-Fi)
 - **Safe Local-Network TLS Trust (TOFU + SHA-256 Pinning):** Enforces `https://` / `wss://` (no cleartext token transmission), never blindly trusts arbitrary HTTPS hosts, verifies local LAN IPs via strict binary IPv4/IPv6 parsing, supports explicit SHA-256 leaf certificate pinning, recognises an approved Studio by its public key across Wi-Fi and USB-C addresses, and flags fingerprint changes on previously trusted LAN hosts.
 - **Works with Every OrbitScan Rig Mode:** Synchronized WebSocket clock-offset shutter (`fire_shutter`) and remote torch control (`set_torch`) work identically with **Manual Lazy Susan**, **AutoRig Compact**, and **AutoRig XL**.
@@ -92,7 +105,20 @@ xcodebuild \
 ```text
 orbitscan-ios/
 ├── Sources/
-│   ├── OrbitScanCompanionApp.swift       # Main SwiftUI viewfinder, HUD, shutter & AutoRig sync dock
+│   ├── OrbitScanCompanionApp.swift       # App start, navigation, opening and closing the camera
+│   ├── ProjectsView.swift                # Project list, new project
+│   ├── ProjectView.swift                 # One project: photos, build, size, improve, print and share
+│   ├── PhotosView.swift                  # Photo grid, import from the Photos app
+│   ├── ModelScreen.swift                 # 3D viewer and measuring
+│   ├── CadView.swift                     # CAD rebuild: start, follow, answer, ask for changes
+│   ├── ZoomablePicture.swift             # Pinch to zoom
+│   ├── StudioStore.swift                 # Project state and every request to Studio
+│   ├── StudioModels.swift                # Studio's replies, and what to do next
+│   ├── STLMesh.swift                     # STL reader
+│   ├── StudioLink.swift                  # Pairing, certificate and sign-in questions
+│   ├── TokenStore.swift                  # Optional API token in the Keychain
+│   ├── UploadQueue.swift                 # Photos waiting to be sent
+│   ├── CaptureView.swift                 # Viewfinder, HUD, shutter & AutoRig sync dock
 │   ├── CapturePipeline.swift             # Overlapping photos: fast shutter, shot numbers, timeouts
 │   ├── PrecisionCameraController.swift   # 48MP HEIF/ProRAW, manual AE/AF/WB, LiDAR depth, CoreMotion
 │   ├── OrbitSyncManager.swift            # Auth, open-project following, uploads, WSS shutter, TOFU/SHA-256 TLS

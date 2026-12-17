@@ -745,6 +745,15 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         started: (() -> Void)? = nil,
         completion: @escaping (_ shotId: String?, _ images: [Data]) -> Void
     ) {
+        // Remote shots arrive on another queue. Start on main, so the bracket's state changes stay in order.
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async {
+                self.captureFocusBracket(
+                    lensPositions: lensPositions, shotId: shotId, started: started, completion: completion
+                )
+            }
+            return
+        }
         guard let dev = activeDevice, dev.isLockingFocusWithCustomLensPositionSupported else {
             captureFullResolutionPhoto(shotId: shotId, started: started) { name, payload in
                 completion(name, payload.map { [$0.imageData] } ?? [])
@@ -758,13 +767,13 @@ final class PrecisionCameraController: NSObject, ObservableObject {
                 )
             }
         }
-        onMain {
-            if reserved { self.isCapturingBracket = true }
-            self.lastStatus = reserved
-                ? "Focus Bracketing (\(lensPositions.count)× 48MP)…"
-                : CapturePipeline<CaptureSnapshot>.Refusal.bracketRunning.message
+        guard reserved else {
+            lastStatus = CapturePipeline<CaptureSnapshot>.Refusal.bracketRunning.message
+            completion(nil, [])
+            return
         }
-        if !reserved { completion(nil, []) }
+        isCapturingBracket = true
+        lastStatus = "Focus Bracketing (\(lensPositions.count)× 48MP)…"
     }
 
     /// Every step runs on the main queue.

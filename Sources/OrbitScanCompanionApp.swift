@@ -71,6 +71,11 @@ struct ContentView: View {
         !sessionId.isEmpty && !camera.isCapturingBracket && !camera.isShutterBusy
     }
 
+    /// The shutter's look. Unlike `canCapture` it ignores the short exposure, so fast taps do not make it blink.
+    private var shutterLooksReady: Bool {
+        !sessionId.isEmpty && !camera.isCapturingBracket && !pipelineFull
+    }
+
     private var pipelineFull: Bool {
         camera.inFlightCaptureCount >= PrecisionCameraController.maxInFlightCaptures
     }
@@ -422,10 +427,10 @@ struct ContentView: View {
             } label: {
                 ZStack {
                     Circle()
-                        .stroke(sync.isConnected ? Color.cyan : (canCapture ? Color.orange : Color.gray), lineWidth: 4)
+                        .stroke(sync.isConnected ? Color.cyan : (shutterLooksReady ? Color.orange : Color.gray), lineWidth: 4)
                         .frame(width: 74, height: 74)
                     Circle()
-                        .fill(canCapture ? Color.white : Color.gray.opacity(0.5))
+                        .fill(shutterLooksReady ? Color.white : Color.gray.opacity(0.5))
                         .frame(width: 60, height: 60)
                     if camera.isCapturingBracket || pipelineFull {
                         ProgressView()

@@ -176,6 +176,8 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     /// It belongs to one Studio, whatever address that one is reached on. Any other never gets to see it.
     private var apiToken = ""
     private var tokenStudio = ""
+    /// The user wants this token kept, once Studio has accepted it.
+    private var keepToken = false
 
     /// Optional explicit SHA-256 hex fingerprint (64 hex chars) to pin the Studio TLS leaf cert (thread-safe).
     var pinnedCertSHA256: String {
@@ -342,6 +344,10 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         lock.lock()
         // The same Mac may be trusted under several addresses: forget all of them.
         let key = trustedKeys[host.lowercased()]
+        if let key {
+            TokenStore.delete(studio: key)
+            if tokenStudio == key { (apiToken, keepToken) = ("", false) }
+        }
         let hosts = trustedKeys.filter { $0.value == key }.map(\.key) + [host.lowercased()]
         for name in hosts {
             trustedLocalCerts.removeValue(forKey: name)
@@ -448,6 +454,10 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     private func authenticate(base: String, needsAuth: Bool, completion: @escaping (AuthResult) -> Void) {
         let host = URLComponents(string: base)?.host ?? ""
         let studio = studioIdentity(host: host)
+        if needsAuth, token(forHost: host).isEmpty, let kept = TokenStore.read(studio: studio) {
+            apiToken = kept
+            tokenStudio = studio
+        }
         let token = token(forHost: host)
         guard !token.isEmpty else {
             completion(needsAuth ? .needsToken(SignInRequest(studio: studio, message: "This Studio is protected by an API token.")) : .ok)
@@ -461,10 +471,14 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try? JSONSerialization.data(withJSONObject: ["token": token])
+        let keep = keepToken
         urlSession.dataTask(with: request) { _, response, error in
             switch (response as? HTTPURLResponse)?.statusCode {
-            case 200: completion(.ok)
+            case 200:
+                if keep { TokenStore.save(token, studio: studio) }
+                completion(.ok)
             case 401, 403:
+                TokenStore.delete(studio: studio)
                 completion(.needsToken(SignInRequest(studio: studio, message: "Studio did not accept that token. Check it and try again.")))
             default: completion(.unreachable("Auth error: \(error?.localizedDescription ?? "Studio had a problem")"))
             }
@@ -690,7 +704,9 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     }
 
     /// The user typed the API token.
-    func signIn(token: String, for request: SignInRequest) {
+    func signIn(token: String, keep: Bool, for request: SignInRequest) {
+        keepToken = keep
+        if !keep { TokenStore.delete(studio: request.studio) }
         apiToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         tokenStudio = request.studio
         signInRequest = nil

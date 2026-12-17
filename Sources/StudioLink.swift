@@ -130,9 +130,9 @@ private struct StudioSheets: ViewModifier {
                     onReject: { link.sync.rejectPendingCertificate() }
                 )
             case .signIn(let request):
-                SignInSheet(request: request) { token in
+                SignInSheet(request: request) { token, keep in
                     link.sheet = nil
-                    link.sync.signIn(token: token, for: request)
+                    link.sync.signIn(token: token, keep: keep, for: request)
                 }
             }
         }
@@ -142,10 +142,11 @@ private struct StudioSheets: ViewModifier {
 /// Asks for Studio's API token, only when Studio wants one.
 struct SignInSheet: View {
     let request: SignInRequest
-    let onSignIn: (String) -> Void
+    let onSignIn: (_ token: String, _ keep: Bool) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var token = ""
+    @AppStorage("orbitscan.staySignedIn") private var keep = false
     @FocusState private var typing: Bool
 
     private var cleaned: String { token.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -166,6 +167,13 @@ struct SignInSheet: View {
                 } footer: {
                     Text("It is the value of ORBITSCAN_API_TOKEN on the Mac that runs Studio. If both devices use the same Apple Account, you can copy it there and paste it here.")
                 }
+                Section {
+                    Toggle("Stay signed in on this iPhone", isOn: $keep)
+                } footer: {
+                    Text(keep
+                         ? "The token is kept in this iPhone's Keychain, for this Studio only. Revoking its certificate in the connection menu removes it."
+                         : "The token is forgotten when the app closes, and you are asked for it again.")
+                }
             }
             .navigationTitle("Sign In to Studio")
             .navigationBarTitleDisplayMode(.inline)
@@ -181,6 +189,6 @@ struct SignInSheet: View {
 
     private func signIn() {
         guard !cleaned.isEmpty else { return }
-        onSignIn(cleaned)
+        onSignIn(cleaned, keep)
     }
 }

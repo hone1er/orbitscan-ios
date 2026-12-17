@@ -77,13 +77,13 @@ for state in ["completed", "failed", "cancelled", "interrupted", "handoff_ready"
 check(job("failed", #""error":"CAD rebuild failed QA (Grade=FAIL)""#).problemText?.contains("Grade") == false, "check names are not shown to users")
 
 // MARK: CAD setup
-func setup(_ provider: String, kind: String = "cloud", key: Bool = true, exec: Bool = false, url: String = "", configured: Bool = true) -> CadSetup {
+func setup(_ provider: String, kind: String = "cloud", key: Bool = true, exec: Bool = false, url: String = "", configured: Bool = true) -> CadPlan {
     CadSetup(json("""
     {"configured":\(configured),"code_exec_enabled":\(exec),
      "config":{"ai_provider":"\(provider)","model":"m","cad_adapter":"c","base_url":"\(url)","api_key_configured":\(key)},
      "providers":[{"id":"\(provider)","name":"AI","kind":"\(kind)","requires_api_key":\(kind == "cloud")}],
      "cad_adapters":[{"id":"c","name":"CAD","available":true,"requires_code_exec_opt_in":\(provider == "external_agent")}]}
-    """))
+    """)).plan()
 }
 check(setup("gemini").problem == nil && !setup("gemini").isLocal, "a cloud AI can start, and is named as one")
 check(setup("gemini", key: false).problem != nil, "a missing key is explained")
@@ -93,6 +93,36 @@ check(setup("claude", kind: "harness", exec: true).problem == nil, "with consent
 check(setup("ollama", kind: "local", url: "http://127.0.0.1:11434").isLocal, "an AI on the Mac is local")
 check(!setup("ollama", kind: "local", url: "http://127.0.0.1.example.com").isLocal, "a similar host name is not local")
 check(setup("external_agent", kind: "agent").problem == nil, "hand-off needs no consent")
+
+// MARK: Choosing the AI
+let studioCad = """
+{"configured":true,"code_exec_enabled":false,
+ "config":{"ai_provider":"ollama","model":"qwen3.5:9b","cad_adapter":"fusion","base_url":"http://127.0.0.1:11434","api_key_configured":false},
+ "providers":[
+  {"id":"ollama","name":"Ollama","kind":"local","default_model":"big","models":["big"],"default_base_url":"http://127.0.0.1:11434","compatible_adapters":["openscad","solidcraft"]},
+  {"id":"gemini","name":"Gemini","kind":"cloud","requires_api_key":true,"default_model":"g1","models":["g1","g2"],"default_base_url":"https://example.com","compatible_adapters":["openscad"]},
+  {"id":"claude_code","name":"Claude Code","kind":"harness","default_model":"sonnet","models":["sonnet"],"detected":false},
+  {"id":"external_agent","name":"Agent","kind":"external","default_model":"a","models":["a"],"detected":false}],
+ "cad_adapters":[{"id":"fusion","name":"Fusion","available":true},{"id":"openscad","name":"OpenSCAD","available":true},
+  {"id":"solidcraft","name":"SolidCraft","available":false}]}
+"""
+let cad = CadSetup(json(studioCad))
+check(cad.plan().provider?.id == "ollama" && cad.plan().model == "qwen3.5:9b" && cad.plan().isLocal, "without a choice, Studio's own is used")
+check(cad.plan().cadApp?.id == "openscad" && cad.plan().problem == nil, "a CAD app the AI cannot use is replaced by one it can")
+let gemini = cad.plan(.init(provider: "gemini"))
+check(gemini.needsKey && gemini.problem != nil && gemini.model == "g1" && !gemini.isLocal, "another cloud AI asks for its key")
+check(cad.plan(.init(provider: "gemini", model: "g2")).model == "g2", "its model can be chosen")
+check(cad.plan(.init(model: "x")).model == "qwen3.5:9b", "a model is never given to an AI it was not chosen for")
+check(cad.plan(.init(provider: "gone", model: "x")).model == "qwen3.5:9b", "a choice that no longer exists is forgotten")
+check(cad.plan(.init(provider: "claude_code")).problem?.contains("not found") == true, "a missing program is explained")
+check(cad.plan(.init(provider: "external_agent")).problem == nil, "an agent can always be waited for")
+let withKey = studioCad.replacingOccurrences(of: #""ai_provider":"ollama""#, with: #""ai_provider":"gemini""#)
+    .replacingOccurrences(of: #""api_key_configured":false"#, with: #""api_key_configured":true"#)
+check(CadSetup(json(withKey)).plan().problem == nil, "the saved key is used for the AI it belongs to")
+let ollamaOn = CadSetup(json(studioCad), local: json(#"{"ollama":{"online":true,"models":["small"]}}"#))
+check(ollamaOn.models(of: ollamaOn.providers[0]) == ["qwen3.5:9b", "small"], "only models on the Mac are offered, and the one in use")
+let ollamaOff = CadSetup(json(studioCad), local: json(#"{"ollama":{"online":false,"models":[]}}"#))
+check(ollamaOff.plan().problem?.contains("not running") == true, "a stopped AI is explained")
 
 // MARK: Pipelines
 let inspector = #"{"id":"dfm-inspector","name":"Inspector","connected":true,"fields":[{"name":"process","type":"select","options":["FDM",{"value":"cnc","label":"CNC"}],"default":"FDM"},{"name":"wall","label":"Wall","type":"number","default":0.8},{"name":"strict","type":"checkbox","default":false},{"name":"notes","type":"textarea"}]}"#

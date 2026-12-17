@@ -16,6 +16,7 @@
    - QR code pairing accepts only `https://` URLs targeting verified local LAN / `.local` hosts (with optional exact 64-hex SHA-256 pins) and always displays an explicit confirmation sheet before applying. An API token is tied to the public key of the Studio it was typed for and is never sent to another one, whatever address is used.
    - Supports OrbitScan Studio's optional `ORBITSCAN_API_TOKEN` via `POST /api/auth/session` (receiving an `HttpOnly; SameSite=Strict` cookie inside an ephemeral in-memory `URLSessionConfiguration.ephemeral` session) and the `X-OrbitScan-Token` request header — never placing secrets in URL query strings. Cookies stay in memory.
    - The token stays in memory too, unless you turn on **Stay signed in on this iPhone** (off by default). It is then kept in the iOS Keychain, readable only while this iPhone is unlocked, and never synced to iCloud or restored to another device. It is removed when you revoke that Studio's certificate, when Studio rejects it, or when you sign in with the switch off.
+   - An AI API key typed in the app goes to your Studio over the same verified connection and is kept there. The app never stores it, and Studio never sends it back.
 3. **Scoped iOS Permissions:**
    - Declares minimal `Info.plist` usage descriptions for Camera (`NSCameraUsageDescription`), Local Network (`NSLocalNetworkUsageDescription`), Bonjour browsing (`_orbitscan._tcp`, `_https._tcp`), and Motion (`NSMotionUsageDescription`), with `NSAllowsLocalNetworking` instead of broad ATS exceptions.
 

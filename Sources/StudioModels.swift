@@ -323,49 +323,167 @@ enum NextStep: Equatable {
     }
 }
 
-/// Which AI and CAD app Studio is set up to use.
+/// The AIs and CAD apps Studio can use, and which ones it is set to.
 struct CadSetup: Equatable {
-    let providerName: String
+    struct Provider: Identifiable, Equatable {
+        let id: String
+        let name: String
+        let kind: String
+        let needsKey: Bool
+        let defaultModel: String
+        let models: [String]
+        let address: String
+        /// False only when Studio looked for it and it is not there.
+        let isInstalled: Bool
+        /// Empty when Studio does not say.
+        let cadApps: [String]
+    }
+
+    struct CadApp: Identifiable, Equatable {
+        let id: String
+        let name: String
+        let isAvailable: Bool
+        let runsPrograms: Bool
+    }
+
+    /// What the user picked on this phone. Empty parts follow Studio. A model and a CAD app only count for their AI.
+    struct Choice: Equatable {
+        var provider = ""
+        var model = ""
+        var cadApp = ""
+    }
+
+    let providers: [Provider]
+    let cadApps: [CadApp]
+    /// Nil until somebody has set Studio up.
+    let saved: Choice?
+    /// Studio keeps one key, for the AI it is set to.
+    let hasKey: Bool
+    private let savedAddress: String
+    private let mayRunPrograms: Bool
+    private let fallbackCadApp: String
+    /// Models found on the Mac, for AIs that run there.
+    private let localModels: [String: [String]]
+    private let stopped: Set<String>
+
+    /// `local` is Studio's list of models on the Mac. It takes a moment, so it may come later.
+    init(_ json: JSON, local: JSON = JSON(nil)) {
+        providers = json["providers"].array.compactMap { item -> Provider? in
+            guard let id = item["id"].string else { return nil }
+            let kind = item["kind"].string ?? ""
+            return Provider(
+                id: id, name: item["name"].string ?? id, kind: kind,
+                needsKey: item["requires_api_key"].bool,
+                defaultModel: item["default_model"].string ?? "",
+                models: item["models"].array.compactMap(\.string),
+                address: item["default_base_url"].string ?? "",
+                isInstalled: kind != "harness" || !item["detected"].exists || item["detected"].bool,
+                cadApps: item["compatible_adapters"].array.compactMap(\.string)
+            )
+        }
+        cadApps = json["cad_adapters"].array.compactMap { item -> CadApp? in
+            guard let id = item["id"].string else { return nil }
+            return CadApp(
+                id: id, name: item["name"].string ?? id,
+                isAvailable: item["available"].bool, runsPrograms: item["requires_code_exec_opt_in"].bool
+            )
+        }
+        let config = json["config"]
+        fallbackCadApp = config["cad_adapter"].string ?? ""
+        saved = json["configured"].bool
+            ? Choice(provider: config["ai_provider"].string ?? "", model: config["model"].string ?? "", cadApp: fallbackCadApp)
+            : nil
+        hasKey = config["api_key_configured"].bool
+        savedAddress = config["base_url"].string ?? ""
+        mayRunPrograms = json["code_exec_enabled"].bool
+
+        var found: [String: [String]] = [:]
+        var stopped: Set<String> = []
+        for id in ["ollama", "lmstudio", "opencode"] where local[id].exists {
+            found[id] = local[id]["models"].array.compactMap(\.string)
+            if local[id]["online"].exists && !local[id]["online"].bool { stopped.insert(id) }
+        }
+        localModels = found
+        self.stopped = stopped
+    }
+
+    /// Models to choose from. Those found on the Mac are the only ones that can run there.
+    func models(of provider: Provider) -> [String] {
+        let found = localModels[provider.id] ?? []
+        var list = found.isEmpty ? provider.models : found
+        if let saved, saved.provider == provider.id, !saved.model.isEmpty, !list.contains(saved.model) {
+            list.insert(saved.model, at: 0)
+        }
+        return list
+    }
+
+    /// CAD apps this AI can work with that are on the Mac.
+    func cadApps(for provider: Provider) -> [CadApp] {
+        cadApps.filter { $0.isAvailable && (provider.cadApps.isEmpty || provider.cadApps.contains($0.id)) }
+    }
+
+    /// What a rebuild would use with this choice.
+    func plan(_ choice: Choice = Choice()) -> CadPlan {
+        let wanted = providers.first { $0.id == choice.provider } ?? providers.first { $0.id == saved?.provider }
+        guard let provider = wanted else {
+            return CadPlan(
+                provider: nil, model: "", cadApp: nil, isLocal: false, waitsForAgent: false, needsKey: false,
+                problem: "Choose the AI that should rebuild the scan."
+            )
+        }
+        let isSaved = provider.id == saved?.provider
+        let savedModel = isSaved ? saved?.model ?? "" : ""
+        let models = models(of: provider)
+        let isChosen = provider.id == choice.provider
+        var model = isChosen ? choice.model : ""
+        if model.isEmpty { model = savedModel }
+        if model.isEmpty { model = models.contains(provider.defaultModel) ? provider.defaultModel : models.first ?? provider.defaultModel }
+
+        let usable = cadApps(for: provider)
+        let cadApp = usable.first { isChosen && $0.id == choice.cadApp }
+            ?? cadApps.first { $0.id == fallbackCadApp && (provider.cadApps.isEmpty || provider.cadApps.contains($0.id)) }
+            ?? usable.first
+        let address = isSaved && !savedAddress.isEmpty ? savedAddress : provider.address
+        let host = URLComponents(string: address)?.host ?? ""
+        let waitsForAgent = provider.id == "external_agent"
+        let needsKey = provider.needsKey && !(isSaved && hasKey)
+        return CadPlan(
+            provider: provider, model: model, cadApp: cadApp,
+            isLocal: ["127.0.0.1", "localhost", "::1", "[::1]"].contains(host),
+            waitsForAgent: waitsForAgent, needsKey: needsKey,
+            // An agent runs the CAD app itself, so Studio needs no permission for that.
+            problem: waitsForAgent ? nil : problem(provider, cadApp, needsKey: needsKey)
+        )
+    }
+
+    private func problem(_ provider: Provider, _ cadApp: CadApp?, needsKey: Bool) -> String? {
+        if needsKey { return "\(provider.name) needs its API key." }
+        if !provider.isInstalled { return "\(provider.name) was not found on your Mac." }
+        if stopped.contains(provider.id) { return "\(provider.name) is not running on your Mac." }
+        if provider.kind == "harness" && !mayRunPrograms {
+            return "Studio is not allowed to start \(provider.name) yet. Allow it once in Studio on your Mac."
+        }
+        guard let cadApp else { return "No CAD app on your Mac works with \(provider.name)." }
+        if !cadApp.isAvailable { return "\(cadApp.name) was not found on your Mac." }
+        if cadApp.runsPrograms && !mayRunPrograms {
+            return "Studio is not allowed to run \(cadApp.name) yet. Allow it once in Studio on your Mac."
+        }
+        return nil
+    }
+}
+
+/// The AI and CAD app for one rebuild.
+struct CadPlan: Equatable {
+    let provider: CadSetup.Provider?
     let model: String
-    let cadName: String
+    let cadApp: CadSetup.CadApp?
     /// True when the AI runs on the Studio computer, so nothing about the scan leaves it.
     let isLocal: Bool
-    /// What has to be done in Studio on the Mac first. Nil when it can start.
-    let problem: String?
     /// The job is only prepared, for an AI agent the user starts on the Mac.
     let waitsForAgent: Bool
-
-    init(_ json: JSON) {
-        let config = json["config"]
-        let providerId = config["ai_provider"].string ?? ""
-        let provider = json["providers"].array.first { $0["id"].string == providerId } ?? JSON(nil)
-        let cadId = config["cad_adapter"].string ?? ""
-        let cad = json["cad_adapters"].array.first { $0["id"].string == cadId } ?? JSON(nil)
-        providerName = provider["name"].string ?? providerId
-        model = config["model"].string ?? ""
-        cadName = cad["name"].string ?? cadId
-
-        let host = config["base_url"].string.flatMap { URLComponents(string: $0)?.host }
-        isLocal = ["127.0.0.1", "localhost", "::1", "[::1]"].contains(host ?? "")
-        waitsForAgent = providerId == "external_agent"
-
-        if !json["configured"].bool {
-            problem = "Choose an AI and a CAD app in Studio on your Mac first, under Connections."
-        } else if waitsForAgent {
-            // The agent runs the CAD app itself, so Studio needs no permission or key for that.
-            problem = nil
-        } else if provider["requires_api_key"].bool && !config["api_key_configured"].bool {
-            problem = "\(providerName) needs its API key. Add it in Studio on your Mac, under Connections."
-        } else if provider["kind"].string == "harness" && !json["code_exec_enabled"].bool {
-            problem = "Studio is not allowed to start \(providerName) yet. Allow it once in Studio on your Mac."
-        } else if cad["requires_code_exec_opt_in"].bool && !json["code_exec_enabled"].bool {
-            problem = "Studio is not allowed to run \(cadName) yet. Allow it once in Studio on your Mac."
-        } else if cad.exists && !cad["available"].bool {
-            problem = "\(cadName) was not found on your Mac."
-        } else {
-            problem = nil
-        }
-    }
+    let needsKey: Bool
+    /// What has to be done first. Nil when it can start.
+    let problem: String?
 }
 
 /// One attempt at rebuilding the scan as an editable CAD model.

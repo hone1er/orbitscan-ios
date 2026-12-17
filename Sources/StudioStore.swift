@@ -13,6 +13,7 @@ final class StudioStore: ObservableObject {
     /// The project that is open in Studio and here. There is always one at most.
     @Published private(set) var project: ProjectDetail?
     @Published private(set) var cadSetup: CadSetup?
+    private var localModels = JSON(nil)
     @Published private(set) var cadJob: CadJob?
     @Published private(set) var printers: [Printer] = []
     @Published private(set) var printerId: String?
@@ -28,7 +29,7 @@ final class StudioStore: ObservableObject {
     /// Blurry photos are worth knowing about while still standing at the part.
     @Published private(set) var lastPhotoNote: PhotoNote?
 
-    enum Action: Hashable { case open, create, rename, delete, build, rescale, cleanup, cad, share, printer, deletePhoto, pipeline }
+    enum Action: Hashable { case open, create, rename, delete, build, rescale, cleanup, cad, share, printer, deletePhoto, pipeline, cadKey }
 
     struct PhotoNote: Equatable {
         let id: String
@@ -295,9 +296,31 @@ final class StudioStore: ObservableObject {
         guard let scan = OrbitSyncManager.encodedSessionPathSegment(id),
               let data = try? await sync.request("GET", "/api/cad-agent/status?scan_id=\(scan)"), id == sync.sessionId else { return }
         let status = JSON(data: data)
-        cadSetup = CadSetup(status)
+        showCadSetup(status)
         let latest = status["recent_jobs"].array.compactMap(CadJob.init).first { $0.scanId == id }
         if cadJob != latest { cadJob = latest }
+    }
+
+    private func showCadSetup(_ status: JSON) {
+        let setup = CadSetup(status, local: localModels)
+        if cadSetup != setup { cadSetup = setup }
+    }
+
+    /// Which models are on the Mac. Studio has to ask each AI there, so only the CAD screen does this.
+    func loadLocalModels() async {
+        guard let data = try? await sync.request("GET", "/api/cad-agent/local-models") else { return }
+        localModels = JSON(data: data)
+        await loadCad()
+    }
+
+    /// Give Studio the key for an AI. Studio keeps one at a time, and is set to that AI from then on.
+    func saveKey(_ key: String, for plan: CadPlan) async -> Bool {
+        await run(.cadKey) {
+            guard let provider = plan.provider else { return }
+            var body: [String: Any] = ["ai_provider": provider.id, "model": plan.model, "api_key": key]
+            if let cadApp = plan.cadApp { body["cad_adapter"] = cadApp.id }
+            self.showCadSetup(JSON(data: try await self.sync.request("POST", "/api/cad-agent/config", body: body)))
+        }
     }
 
     private func loadCadJob(_ id: String) async {
@@ -313,7 +336,7 @@ final class StudioStore: ObservableObject {
         }
     }
 
-    func startCad(material: String, notes: String) async -> Bool {
+    func startCad(_ plan: CadPlan, material: String, notes: String) async -> Bool {
         await run(.cad) {
             guard let project = self.project else { return }
             var body: [String: Any] = [
@@ -321,6 +344,12 @@ final class StudioStore: ObservableObject {
                 "scale_confirmed": project.model?.hasRealSize ?? false,
             ]
             if !notes.isEmpty { body["notes"] = notes }
+            // For this rebuild only. Studio's own setup, and the key in it, stay as they are.
+            if let provider = plan.provider {
+                body["ai_provider"] = provider.id
+                body["model"] = plan.model
+            }
+            if let cadApp = plan.cadApp { body["cad_adapter"] = cadApp.id }
             let data = try await self.sync.request("POST", "/api/cad-agent/run", body: body, timeout: 60)
             self.cadJob = CadJob(JSON(data: data)["job"]) ?? self.cadJob
         }

@@ -43,13 +43,6 @@ struct CadView: View {
                 CadKeySheet(store: store, setup: setup, plan: setup.plan(choice), onSaved: followStudio)
             }
         }
-        .alert("Another Model", isPresented: $typingModel) {
-            TextField("Name", text: $typedModel).textInputAutocapitalization(.never).autocorrectionDisabled()
-            Button("Use") { choose(model: typedModel.trimmingCharacters(in: .whitespacesAndNewlines)) }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Type the model's name exactly as the AI's maker writes it.")
-        }
         .sheet(item: $shared) { ActivitySheet(url: $0.url).presentationDetents([.medium, .large]) }
         .sheet(item: $zoomed) { PictureSheet(store: store, picture: $0) }
         .confirmationDialog("Stop the rebuild?", isPresented: $confirmCancel, titleVisibility: .visible) {
@@ -82,7 +75,7 @@ struct CadView: View {
                     .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent).controlSize(.large)
-                .disabled(plan.problem != nil || !hasRealSize || isBusy)
+                .disabled(plan.problem != nil || !hasRealSize || isBusy || (typingModel && typedModel.isEmpty))
                 if startingOver { Button("Back to the Last Result") { startingOver = false } }
             }
         } else {
@@ -102,6 +95,8 @@ struct CadView: View {
         providerId = ""
         model = ""
         cadAppId = ""
+        typingModel = false
+        typedModel = ""
     }
 
     /// Remember which AI it belongs to: Studio may be set to another one later.
@@ -126,6 +121,16 @@ struct CadView: View {
             .pickerStyle(.navigationLink)
             if let provider = plan.provider, !plan.waitsForAgent {
                 modelPicker(setup.models(of: provider), plan)
+                if typingModel {
+                    TextField("Exact name of the model", text: Binding(
+                        get: { typedModel },
+                        set: {
+                            typedModel = $0
+                            choose(model: $0.trimmingCharacters(in: .whitespacesAndNewlines))
+                        }
+                    ))
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                }
                 cadAppPicker(setup.cadApps(for: provider), plan)
             }
             if let problem = plan.problem {
@@ -145,14 +150,11 @@ struct CadView: View {
 
     private func modelPicker(_ models: [String], _ plan: CadPlan) -> some View {
         Picker("Model", selection: Binding(
-            get: { plan.model },
+            get: { typingModel ? Self.otherModel : plan.model },
             set: { name in
-                if name == Self.otherModel {
-                    typedModel = ""
-                    typingModel = true
-                } else {
-                    choose(model: name)
-                }
+                typingModel = name == Self.otherModel
+                typedModel = ""
+                if !typingModel { choose(model: name) }
             }
         )) {
             if !models.contains(plan.model) { Text(plan.model).tag(plan.model) }

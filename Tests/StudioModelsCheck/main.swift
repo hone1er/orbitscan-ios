@@ -174,7 +174,9 @@ func pipelineRun(_ status: String, _ rest: String = "", after seconds: TimeInter
     """), now: runStart.addingTimeInterval(seconds))!
 }
 check(pipelineRun("running").isActive, "a run is followed")
-check(pipelineRun("running", after: 3600).status == .interrupted, "a run Studio forgot is not followed for ever")
+check(pipelineRun("running", after: 12 * 3600).isActive, "a Mac in another time zone does not end it")
+check(pipelineRun("running", after: 48 * 3600).status == .interrupted, "a run Studio forgot is not followed for ever")
+check(pipelineRun("running").cutOff.status == .interrupted && pipelineRun("completed").cutOff.status == .completed, "only a running one is cut off")
 check(pipelineRun("waiting_input", after: 3600).status == .needsAnswer, "a question can wait")
 let files = #""inputs_sent":{"artifacts_in_names":["old.stl"]},"artifacts":[{"name":"old.stl","proxy_url":"/api/x/old.stl"},{"name":"../../new.txt","proxy_url":"/api/x/new.txt"},{"name":"nowhere"}]"#
 let steps = #"{"extension_id":"dfm-inspector","label":"dfm-inspector","status":"waiting_input","message":"m","open_questions":["Thin wall. Go on?"],\#(files)},{"extension_id":"q","status":"skipped","message":"Skipped because previous step 'a' ended with status 'failed'"}"#

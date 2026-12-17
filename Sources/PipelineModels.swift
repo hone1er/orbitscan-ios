@@ -272,7 +272,7 @@ struct PipelineRun: Identifiable, Equatable {
     let id: String
     let projectId: String?
     let name: String
-    let status: Status
+    private(set) var status: Status
     let createdAt: Date?
     /// As Studio wrote it. Changes with every step.
     let updated: String
@@ -283,7 +283,16 @@ struct PipelineRun: Identifiable, Equatable {
     var question: Step? { status == .needsAnswer ? steps.first { $0.id == pausedStep } : nil }
 
     /// A step may take five minutes. A run that says nothing for longer was cut off by Studio closing.
-    private static let longestSilence: TimeInterval = 10 * 60
+    static let longestSilence: TimeInterval = 10 * 60
+    /// The Mac's clock may be in another time zone, so its times only tell after a day.
+    private static let longestAge: TimeInterval = 26 * 60 * 60
+
+    /// For a run this phone has watched without any news for `longestSilence`.
+    var cutOff: PipelineRun {
+        var run = self
+        if run.status == .running { run.status = .interrupted }
+        return run
+    }
 
     init?(_ json: JSON, now: Date = Date()) {
         guard let id = json["run_id"].string else { return nil }
@@ -297,7 +306,7 @@ struct PipelineRun: Identifiable, Equatable {
         switch json["status"].string {
         case "running", "queued":
             let silence = StudioDate.parse(updated).map { now.timeIntervalSince($0) } ?? 0
-            status = silence > Self.longestSilence ? .interrupted : .running
+            status = silence > Self.longestAge ? .interrupted : .running
         case "waiting_input": status = .needsAnswer
         case "completed": status = .completed
         default: status = .failed

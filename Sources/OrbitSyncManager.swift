@@ -45,6 +45,14 @@ struct SignInRequest: Identifiable, Equatable {
     let message: String
 }
 
+/// What a scanned code turned out to be, so the scanner can say why one was refused.
+enum PairingParseResult: Equatable {
+    case valid(PairingPayload)
+    case needsHTTPS(host: String)
+    case unsupportedHost(host: String)
+    case notOrbitScan
+}
+
 /// Parsed and strictly validated result from scanning an OrbitScan Studio QR code (`/api/qr` or `/api/bench-qr`).
 /// Only `https://` URLs targeting a verified local LAN / `.local` host (and optional valid 64-hex SHA-256 pin) are accepted.
 struct PairingPayload: Identifiable, Equatable {
@@ -59,39 +67,41 @@ struct PairingPayload: Identifiable, Equatable {
     }
 
     static func parse(_ raw: String) -> PairingPayload? {
+        guard case .valid(let payload) = parseDetailed(raw) else { return nil }
+        return payload
+    }
+
+    static func parseDetailed(_ raw: String) -> PairingParseResult {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
+        guard !trimmed.isEmpty else { return .notOrbitScan }
 
         // 1. JSON pairing payload: {"hub":"https://...","session":"...","pin":"..."}
         if trimmed.hasPrefix("{") {
             guard let data = trimmed.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let rawHub = (obj["hub"] as? String) ?? (obj["url"] as? String) else {
-                return nil
+                return .notOrbitScan
             }
             let rawSession = (obj["session"] as? String) ?? (obj["session_id"] as? String)
             let rawPin = (obj["pin"] as? String) ?? (obj["sha256"] as? String)
             return validateAndBuild(rawHub: rawHub, rawSession: rawSession, rawPin: rawPin)
         }
 
-        guard let components = URLComponents(string: trimmed) else { return nil }
+        guard let components = URLComponents(string: trimmed) else { return .notOrbitScan }
         let scheme = (components.scheme ?? "").lowercased()
+        let items = components.queryItems ?? []
+        let rawSession = items.first(where: { $0.name == "session" || $0.name == "session_id" })?.value
+        let rawPin = items.first(where: { $0.name == "pin" || $0.name == "sha256" })?.value
 
         // 2. Custom scheme: orbitscan://pair?hub=https://...&session=...&pin=...
         if scheme == "orbitscan" {
-            let items = components.queryItems ?? []
             guard let rawHub = items.first(where: { $0.name == "hub" || $0.name == "url" })?.value else {
-                return nil
+                return .notOrbitScan
             }
-            let rawSession = items.first(where: { $0.name == "session" || $0.name == "session_id" })?.value
-            let rawPin = items.first(where: { $0.name == "pin" || $0.name == "sha256" })?.value
             return validateAndBuild(rawHub: rawHub, rawSession: rawSession, rawPin: rawPin)
         }
 
         // 3. Direct OrbitScan Studio QR URL: https://<lan-host>:8443/phone?session=<id>
-        let items = components.queryItems ?? []
-        let rawSession = items.first(where: { $0.name == "session" || $0.name == "session_id" })?.value
-        let rawPin = items.first(where: { $0.name == "pin" || $0.name == "sha256" })?.value
         return validateAndBuild(rawHub: trimmed, rawSession: rawSession, rawPin: rawPin)
     }
 
@@ -99,33 +109,35 @@ struct PairingPayload: Identifiable, Equatable {
         rawHub: String,
         rawSession: String?,
         rawPin: String?
-    ) -> PairingPayload? {
+    ) -> PairingParseResult {
         let cleanedHub = rawHub.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let comps = URLComponents(string: cleanedHub),
-              (comps.scheme ?? "").lowercased() == "https",
+              let scheme = comps.scheme?.lowercased(), scheme == "https" || scheme == "http",
               comps.user == nil,
               comps.password == nil,
               let host = comps.host,
-              !host.isEmpty,
-              OrbitSyncManager.isLocalLANHost(host) else {
-            return nil
+              !host.isEmpty else {
+            return .notOrbitScan
         }
+        // First the host: for a website, "requires HTTPS" would be the wrong advice.
+        guard OrbitSyncManager.isLocalLANHost(host) else { return .unsupportedHost(host: host) }
+        guard scheme == "https" else { return .needsHTTPS(host: host) }
 
         if let port = comps.port, !(1...65535).contains(port) {
-            return nil
+            return .notOrbitScan
         }
 
         // Validate optional certificate pin: if supplied, must be exact 64 hex chars (SHA-256)
         var validatedPin: String?
         if let rawPinStr = rawPin?.trimmingCharacters(in: .whitespacesAndNewlines), !rawPinStr.isEmpty {
             let normalized = OrbitSyncManager.normalizedPin(rawPinStr)
-            guard normalized.count == 64 else { return nil }
+            guard normalized.count == 64 else { return .notOrbitScan }
             validatedPin = normalized
         }
 
         var validatedSession: String?
         if let rawSess = rawSession?.trimmingCharacters(in: .whitespacesAndNewlines), !rawSess.isEmpty {
-            guard OrbitSyncManager.encodedSessionPathSegment(rawSess) != nil else { return nil }
+            guard OrbitSyncManager.encodedSessionPathSegment(rawSess) != nil else { return .notOrbitScan }
             validatedSession = rawSess
         }
 
@@ -133,12 +145,12 @@ struct PairingPayload: Identifiable, Equatable {
         let portPart = comps.port.map { ":\($0)" } ?? ""
         let normalizedBase = "https://\(formattedHost)\(portPart)"
 
-        return PairingPayload(
+        return .valid(PairingPayload(
             hubBaseURL: normalizedBase,
             host: host,
             sessionId: validatedSession,
             certPinSHA256: validatedPin
-        )
+        ))
     }
 }
 
@@ -161,6 +173,10 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     @Published var captureProblem: String?
     /// Studio wants its API token before it lets this iPhone in.
     @Published var signInRequest: SignInRequest?
+    /// The Studio that answered last wants an API token.
+    @Published private(set) var authRequired = false
+    /// Goes up whenever a token is saved in or removed from the Keychain, so screens look again.
+    @Published private(set) var savedTokenRevision = 0
     @Published var rttMs: Double = 0
     @Published var clockOffsetMs: Double = 0
     @Published var sessionFrameCount = 0
@@ -178,6 +194,9 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     private var tokenStudio = ""
     /// The user wants this token kept, once Studio has accepted it.
     private var keepToken = false
+    /// Typed before connecting, when the Studio's identity is not known yet. Meant for this address only, and
+    /// used only after the certificate there was verified.
+    private var pendingToken: (token: String, host: String, keep: Bool)?
 
     /// Optional explicit SHA-256 hex fingerprint (64 hex chars) to pin the Studio TLS leaf cert (thread-safe).
     var pinnedCertSHA256: String {
@@ -195,6 +214,8 @@ final class OrbitSyncManager: NSObject, ObservableObject {
 
     var onScheduledShutter: ((String, Double, CaptureTarget) -> Void)?
     var onRemoteTorchChange: ((Bool) -> Void)?
+    /// The zoom as the user reads it: 1 is the main camera's full view.
+    var onRemoteZoomChange: ((Double) -> Void)?
     /// Every message Studio sends about the open project, on the main thread.
     let studioEvents = PassthroughSubject<(type: String, message: JSON), Never>()
 
@@ -222,6 +243,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     // Connection state below is used only on the main thread.
     private var activeBase: String?
     private var knownAddresses: [String] = []
+    private var lastTargetHost: String?
     private var connectionAttempt = 0
     private var failedAttempts = 0
     private var reconnectWork: DispatchWorkItem?
@@ -234,6 +256,11 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     private let pathMonitor = NWPathMonitor()
     private var retryActionAfterTrust: (() -> Void)?
     private var lastReportedResolution: String = "--"
+    private var lastTorchEnabled = false
+    private var lastTorchAvailable = false
+    private var lastZoomFactor = 1.0
+    private var lastZoomStops: [Double] = []
+    private var cameraStateWork: DispatchWorkItem?
     private let lock = NSLock()
 
     override init() {
@@ -347,6 +374,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         if let key {
             TokenStore.delete(studio: key)
             if tokenStudio == key { (apiToken, keepToken) = ("", false) }
+            savedTokenRevision += 1
         }
         let hosts = trustedKeys.filter { $0.value == key }.map(\.key) + [host.lowercased()]
         for name in hosts {
@@ -405,10 +433,21 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         return seenKeys[host.lowercased()] ?? trustedKeys[host.lowercased()] ?? ""
     }
 
+    /// An IPv6 address has brackets in a URL, but not in a certificate challenge.
+    private static func normalizedHost(_ host: String) -> String {
+        host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+    }
+
+    private static func normalizedHost(ofURL urlString: String) -> String? {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parts = URLComponents(string: trimmed), parts.scheme?.lowercased() == "https",
+              let host = parts.host, !host.isEmpty else { return nil }
+        return normalizedHost(host)
+    }
+
     /// Names the Studio at an address by its key, so the same Mac is recognised over Wi-Fi and USB-C.
     private func studioIdentity(host: String) -> String {
-        // An IPv6 address has brackets in a URL, but not in a certificate challenge.
-        let name = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        let name = Self.normalizedHost(host)
         let key = studioKey(host: name)
         return key.isEmpty ? "host:\(name)" : key
     }
@@ -425,6 +464,49 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     }
 
     // MARK: - Auth
+
+    /// The user typed a token next to the address. It waits until that Studio has shown its certificate.
+    func stageManualToken(_ rawToken: String, forBaseURL urlString: String, keep: Bool) {
+        let token = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty, let host = Self.normalizedHost(ofURL: urlString) else { return }
+        pendingToken = (token, host, keep)
+    }
+
+    /// The typed token is for the address it was typed for, or for the same Mac answering on another address.
+    private func takePendingToken(host: String, studio: String) -> (token: String, keep: Bool)? {
+        guard let staged = pendingToken else { return nil }
+        let isSameMac = !studioKey(host: staged.host).isEmpty && studioIdentity(host: staged.host) == studio
+        guard staged.host == host || isSameMac else { return nil }
+        pendingToken = nil
+        return (staged.token, staged.keep)
+    }
+
+    func hasSavedToken(forURL urlString: String) -> Bool {
+        guard let host = Self.normalizedHost(ofURL: urlString) else { return false }
+        return TokenStore.read(studio: studioIdentity(host: host)) != nil
+    }
+
+    func forgetSavedToken(forURL urlString: String) {
+        guard let host = Self.normalizedHost(ofURL: urlString) else { return }
+        let studio = studioIdentity(host: host)
+        TokenStore.delete(studio: studio)
+        if tokenStudio == studio { (apiToken, keepToken) = ("", false) }
+        savedTokenRevision += 1
+        guard wantsConnection, studioIdentity(host: currentStudioHost) == studio else { return }
+        let neededToken = authRequired
+        disconnect()
+        // The sign-in cookie would let this iPhone back in without the token.
+        urlSession.reset {}
+        authRequired = neededToken
+        statusMessage = "Signed out. Saved token removed."
+    }
+
+    /// Ask for the token without connecting first. Only possible for a Studio whose key is known.
+    func makeManualSignInRequest(forURL urlString: String) -> SignInRequest? {
+        guard let host = Self.normalizedHost(ofURL: urlString) else { return nil }
+        let key = studioKey(host: host)
+        return key.isEmpty ? nil : SignInRequest(studio: key, message: "This Studio is protected by an API token.")
+    }
 
     private enum AuthResult {
         case ok
@@ -451,16 +533,32 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         }.resume()
     }
 
+    /// Main thread, right after `probe` reached this Studio.
     private func authenticate(base: String, needsAuth: Bool, completion: @escaping (AuthResult) -> Void) {
-        let host = URLComponents(string: base)?.host ?? ""
+        let host = Self.normalizedHost(URLComponents(string: base)?.host ?? "")
+        // The certificate was verified a moment ago, so this is the key of the Studio that answered.
         let studio = studioIdentity(host: host)
-        if needsAuth, token(forHost: host).isEmpty, let kept = TokenStore.read(studio: studio) {
+        if let staged = takePendingToken(host: host, studio: studio) {
+            apiToken = staged.token
+            tokenStudio = studio
+            keepToken = staged.keep
+            if !staged.keep {
+                TokenStore.delete(studio: studio)
+                savedTokenRevision += 1
+            }
+        }
+        // Never send a token to a Studio that does not ask for one.
+        guard needsAuth else {
+            completion(.ok)
+            return
+        }
+        if token(forHost: host).isEmpty, let kept = TokenStore.read(studio: studio) {
             apiToken = kept
             tokenStudio = studio
         }
         let token = token(forHost: host)
         guard !token.isEmpty else {
-            completion(needsAuth ? .needsToken(SignInRequest(studio: studio, message: "This Studio is protected by an API token.")) : .ok)
+            completion(.needsToken(SignInRequest(studio: studio, message: "This Studio is protected by an API token.")))
             return
         }
         guard let url = URL(string: "\(base)/api/auth/session") else {
@@ -472,13 +570,22 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try? JSONSerialization.data(withJSONObject: ["token": token])
         let keep = keepToken
-        urlSession.dataTask(with: request) { _, response, error in
+        urlSession.dataTask(with: request) { [weak self] _, response, error in
             switch (response as? HTTPURLResponse)?.statusCode {
             case 200:
-                if keep { TokenStore.save(token, studio: studio) }
+                if keep {
+                    TokenStore.save(token, studio: studio)
+                    DispatchQueue.main.async { self?.savedTokenRevision += 1 }
+                }
                 completion(.ok)
             case 401, 403:
                 TokenStore.delete(studio: studio)
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    // Unless the user has typed another one in the meantime.
+                    if self.tokenStudio == studio, self.apiToken == token { (self.apiToken, self.keepToken) = ("", false) }
+                    self.savedTokenRevision += 1
+                }
                 completion(.needsToken(SignInRequest(studio: studio, message: "Studio did not accept that token. Check it and try again.")))
             default: completion(.unreachable("Auth error: \(error?.localizedDescription ?? "Studio had a problem")"))
             }
@@ -516,6 +623,10 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             // A Studio we have not met at this address: don't mix it up with another Mac's addresses.
             setKnownAddresses([])
         }
+        let host = Self.normalizedHost(ofURL: base)
+        if let staged = pendingToken, staged.host != host { pendingToken = nil }
+        if host != lastTargetHost { authRequired = false }
+        lastTargetHost = host
         retryActionAfterTrust = { [weak self] in
             self?.connectToHub(resolution: self?.lastReportedResolution)
         }
@@ -531,6 +642,8 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         wantsConnection = false
         UserDefaults.standard.set(false, forKey: Self.autoConnectStorageKey)
         closeSocket()
+        pendingToken = nil
+        authRequired = false
         studioReady = false
         needsProject = false
         statusMessage = "Disconnected"
@@ -643,6 +756,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     }
 
     private func openSession(base: String, needsAuth: Bool, attempt: Int) {
+        authRequired = needsAuth
         authenticate(base: base, needsAuth: needsAuth) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self, self.connectionAttempt == attempt else { return }
@@ -707,8 +821,12 @@ final class OrbitSyncManager: NSObject, ObservableObject {
 
     /// The user typed the API token.
     func signIn(token: String, keep: Bool, for request: SignInRequest) {
+        pendingToken = nil
         keepToken = keep
-        if !keep { TokenStore.delete(studio: request.studio) }
+        if !keep {
+            TokenStore.delete(studio: request.studio)
+            savedTokenRevision += 1
+        }
         apiToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         tokenStudio = request.studio
         signInRequest = nil
@@ -878,7 +996,16 @@ final class OrbitSyncManager: NSObject, ObservableObject {
 
     /// The camera is on screen, so a photo asked for by Studio can be taken.
     var cameraIsOpen = false {
-        didSet { if cameraIsOpen != oldValue { sendStatus(resolution: lastReportedResolution) } }
+        didSet {
+            guard cameraIsOpen != oldValue else { return }
+            if !cameraIsOpen {
+                // Nothing to control any more, and closing the camera turns its light off.
+                cameraStateWork?.cancel()
+                cameraStateWork = nil
+                (lastTorchEnabled, lastTorchAvailable, lastZoomStops) = (false, false, [])
+            }
+            sendStatus(resolution: lastReportedResolution)
+        }
     }
 
     func sendStatus(resolution: String) {
@@ -891,7 +1018,33 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             "resolution": resolution,
             "ready": cameraIsOpen,
             "pending_uploads": uploads.waitingCount,
+            "torch_enabled": lastTorchEnabled,
+            "torch_available": lastTorchAvailable,
+            "zoom_factor": Self.twoDecimals(lastZoomFactor),
+            "zoom_stops": lastZoomStops.map(Self.twoDecimals),
         ])
+    }
+
+    private static func twoDecimals(_ value: Double) -> Double { (value * 100).rounded() / 100 }
+
+    /// Tell Studio how the light and zoom are set. Pinching changes the zoom many times a second, so the
+    /// newest state goes out about seven times a second at most.
+    func sendCameraState(
+        resolution: String, torchEnabled: Bool, torchAvailable: Bool, zoomFactor: Double, zoomStops: [Double]
+    ) {
+        lastReportedResolution = resolution
+        lastTorchEnabled = torchEnabled
+        lastTorchAvailable = torchAvailable
+        if zoomFactor.isFinite { lastZoomFactor = zoomFactor }
+        lastZoomStops = zoomStops.filter(\.isFinite)
+        guard cameraStateWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.cameraStateWork = nil
+            self.sendStatus(resolution: self.lastReportedResolution)
+        }
+        cameraStateWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
 
     // MARK: - Uploads (48MP HEIF + LiDAR Depth + Motion Telemetry)
@@ -1076,8 +1229,9 @@ final class OrbitSyncManager: NSObject, ObservableObject {
 
     // MARK: - Private WS & Helpers
 
+    /// Main thread.
     private func applyAuthHeader(_ request: inout URLRequest) {
-        guard let scheme = request.url?.scheme?.lowercased(),
+        guard authRequired, let scheme = request.url?.scheme?.lowercased(),
               scheme == "https" || scheme == "wss" else {
             return
         }
@@ -1156,6 +1310,10 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         } else if type == "set_torch", let enabled = msg["enabled"] as? Bool {
             DispatchQueue.main.async {
                 self.onRemoteTorchChange?(enabled)
+            }
+        } else if type == "set_zoom", let zoom = msg["zoom"] as? Double, zoom.isFinite, zoom >= 0.25, zoom <= 20 {
+            DispatchQueue.main.async {
+                self.onRemoteZoomChange?(zoom)
             }
         } else if type == "frame_added", let frameCount = msg["frame_count"] as? Int {
             DispatchQueue.main.async {

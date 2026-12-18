@@ -10,6 +10,8 @@ struct ConnectionSheetView: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var isSyncingClock = false
+    @AppStorage("orbitscan.staySignedIn") private var staySignedIn = false
+    @State private var hasSavedToken = false
 
     var body: some View {
         NavigationStack {
@@ -47,7 +49,7 @@ struct ConnectionSheetView: View {
                 // 1. Quick QR Code Pairing
                 Section {
                     Button {
-                        link.sheet = .scanner
+                        link.openScanner()
                     } label: {
                         HStack(spacing: 12) {
                             Image(systemName: "qrcode.viewfinder")
@@ -89,7 +91,7 @@ struct ConnectionSheetView: View {
                     } else {
                         ForEach(discovery.servers) { server in
                             Button {
-                                link.connect(to: server.urlString)
+                                link.connect(to: server.urlString, keepToken: staySignedIn)
                             } label: {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 2) {
@@ -133,8 +135,10 @@ struct ConnectionSheetView: View {
                 } header: {
                     Text("Manual Connection")
                 } footer: {
-                    Text("The first connection asks you to confirm the Mac's certificate. If Studio is protected by an API token, the app asks for it next.\n\nTip: Plugging in USB-C to your Mac also connects automatically if Wi-Fi is slow or isolated.")
+                    Text("The first connection asks you to confirm the Mac's certificate.\n\nTip: Plugging in USB-C to your Mac also connects automatically if Wi-Fi is slow or isolated.")
                 }
+
+                tokenSection
 
                 // 4. Persisted TOFU LAN TLS Certificates
                 if !sync.trustedLocalCerts.isEmpty {
@@ -165,7 +169,7 @@ struct ConnectionSheetView: View {
                 // 5. Connect / Disconnect Action
                 Section {
                     Button {
-                        link.connect()
+                        link.connect(keepToken: staySignedIn)
                     } label: {
                         HStack {
                             Spacer()
@@ -195,9 +199,39 @@ struct ConnectionSheetView: View {
             .onAppear {
                 discovery.startBrowsing()
             }
+            .onChange(of: savedTokenKey, initial: true) { hasSavedToken = sync.hasSavedToken(forURL: link.hubURL) }
             .onDisappear {
                 discovery.stopBrowsing()
             }
+        }
+    }
+
+    /// Looking in the Keychain is slow, so only when the answer can have changed.
+    private var savedTokenKey: [String] {
+        [link.hubURL, "\(sync.savedTokenRevision)", "\(sync.studioReady)"]
+    }
+
+    private var tokenSection: some View {
+        Section {
+            if sync.authRequired && !sync.studioReady {
+                Label("This Studio requires an API token.", systemImage: "key.fill").foregroundStyle(.orange)
+            }
+            SecureField("API Token (ORBITSCAN_API_TOKEN)", text: $link.manualToken)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .textContentType(.password)
+            PasteButton(payloadType: String.self) { texts in
+                DispatchQueue.main.async { link.manualToken = texts.first ?? "" }
+            }
+            Toggle("Stay signed in on this iPhone", isOn: $staySignedIn)
+            if hasSavedToken {
+                Label("Saved in Keychain for this Studio", systemImage: "checkmark.shield.fill").foregroundStyle(.green)
+                Button("Forget Saved Token", role: .destructive) { sync.forgetSavedToken(forURL: link.hubURL) }
+            }
+        } header: {
+            Text("API Token (Optional)")
+        } footer: {
+            Text("Only needed when ORBITSCAN_API_TOKEN is set on your Mac. Sent only to this Studio over HTTPS after its certificate is verified.")
         }
     }
 

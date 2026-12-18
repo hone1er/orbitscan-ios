@@ -552,6 +552,17 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         }
     }
 
+    /// A zoom asked for in Studio, as the user reads it. Takes the lens that has a button for it.
+    func setRemoteZoom(_ requestedZoom: Double) {
+        guard requestedZoom.isFinite, !isCapturingBracket, !isSwitchingLens else { return }
+        if let stop = zoomStops.first(where: { CameraZoom.isSame($0.zoom, requestedZoom) }) {
+            select(stop)
+        } else {
+            setLensZoom(requestedZoom / Self.fullViewZoom(of: activeLens))
+            rememberZoomByHand()
+        }
+    }
+
     func rememberZoomByHand() {
         guard sensorMode == .rear48MP else { return }
         framing.zoomedByHand(to: mainLensZoom)
@@ -795,12 +806,15 @@ final class PrecisionCameraController: NSObject, ObservableObject {
     }
 
     /// Temporarily pause the main preview session (e.g. while the QR scanner sheet uses the camera).
-    func pauseSession() {
+    /// `completion` runs on the main queue once the lens is free, also when the camera was not running.
+    func pauseSession(completion: (() -> Void)? = nil) {
         sessionQueue.async { [weak self] in
-            guard let self = self, self.session.isRunning else { return }
-            self.session.stopRunning()
+            if let self, self.session.isRunning {
+                self.session.stopRunning()
+            }
             DispatchQueue.main.async {
-                self.isRunning = false
+                self?.isRunning = false
+                completion?()
             }
         }
     }

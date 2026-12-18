@@ -341,13 +341,18 @@ final class StudioStore: ObservableObject {
         }
     }
 
-    func startCad(_ plan: CadPlan, material: String, notes: String) async -> Bool {
+    /// Photos go along only when the user asked for it for this rebuild.
+    func startCad(
+        _ plan: CadPlan, material: String, notes: String, includeScanPhotos: Bool = false, scanPhotoCount: Int = 8
+    ) async -> Bool {
         await run(.cad) {
             guard let project = self.project else { return }
             var body: [String: Any] = [
                 "scan_id": project.id, "material": material, "part_name": project.name,
                 "scale_confirmed": project.model?.hasRealSize ?? false,
+                "include_scan_photos": includeScanPhotos,
             ]
+            if includeScanPhotos { body["scan_photo_count"] = scanPhotoCount }
             if !notes.isEmpty { body["notes"] = notes }
             // For this rebuild only. Studio's own setup, and the key in it, stay as they are.
             if let provider = plan.provider {

@@ -42,6 +42,10 @@ final class AppModel: ObservableObject {
         store = StudioStore(sync: sync)
         link = StudioLink(sync: sync)
         ignoreRemoteShutter()
+        link.beforeOpenScanner = { [weak self] done in
+            guard let self, self.cameraIsOpen else { return done() }
+            self.camera.pauseSession(completion: done)
+        }
 
         sync.$liveViewEnabled.removeDuplicates().filter { $0 }
             .sink { [weak self] _ in self?.openCamera() }.store(in: &watchers)
@@ -100,6 +104,7 @@ final class AppModel: ObservableObject {
     /// While the camera is closed, a photo asked for by Studio cannot be taken. Open it, and say so.
     private func ignoreRemoteShutter() {
         sync.onRemoteTorchChange = nil
+        sync.onRemoteZoomChange = nil
         sync.onScheduledShutter = { [weak self] _, _, _ in
             Task { @MainActor in
                 guard let self else { return }

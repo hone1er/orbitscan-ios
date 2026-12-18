@@ -89,6 +89,29 @@ struct CaptureView: View {
         store.project.flatMap { $0.id == sync.sessionId ? $0 : nil }
     }
 
+    /// What can be controlled from Studio, so it shows the same as this screen.
+    private struct RemoteControls: Equatable {
+        let torchEnabled: Bool
+        let torchAvailable: Bool
+        let zoom: Double
+        let stops: [Double]
+    }
+
+    private var remoteControls: RemoteControls {
+        RemoteControls(
+            torchEnabled: camera.torchEnabled, torchAvailable: camera.torchAvailable,
+            zoom: camera.zoomFactor, stops: camera.zoomStops.map(\.zoom)
+        )
+    }
+
+    private func sendRemoteControls() {
+        let now = remoteControls
+        sync.sendCameraState(
+            resolution: camera.lastResolution, torchEnabled: now.torchEnabled, torchAvailable: now.torchAvailable,
+            zoomFactor: now.zoom, zoomStops: now.stops
+        )
+    }
+
     /// Changes when the camera shows another project, or Studio says what is in this one.
     private var framingKey: [String?] { [sync.sessionId, project?.matPreset] }
 
@@ -126,10 +149,11 @@ struct CaptureView: View {
         .onChange(of: sync.liveViewEnabled, initial: true) { _, enabled in camera.setLiveView(enabled: enabled) }
         .onChange(of: uploads.isSending) { _, sending in camera.setLiveViewSlowed(sending) }
         .onChange(of: camera.lastResolution, initial: true) { _, resolution in sync.sendStatus(resolution: resolution) }
-        .onChange(of: link.sheet?.id) { _, sheet in
+        .onChange(of: link.isScannerActive) { _, scanning in
             // Only one of the camera and the QR scanner can use the lens.
-            if sheet == StudioLink.Sheet.scanner.id { camera.pauseSession() } else { camera.resumeSession() }
+            if scanning { camera.pauseSession() } else { camera.resumeSession() }
         }
+        .onChange(of: remoteControls) { sendRemoteControls() }
         .onChange(of: store.lastPhotoNote) { _, note in showPhotoNote(note) }
         .onChange(of: framingKey, initial: true) {
             camera.showProject(
@@ -148,11 +172,20 @@ struct CaptureView: View {
             sync.onScheduledShutter = { shotId, skewMs, target in
                 triggerShutterCapture(shotId: shotId, skewMs: skewMs, target: target)
             }
-            sync.onRemoteTorchChange = { enabled in camera.setTorch(enabled: enabled) }
+            // Studio shows its own guess until the real state comes back, also when the camera refuses.
+            sync.onRemoteTorchChange = { enabled in
+                camera.setTorch(enabled: enabled)
+                sendRemoteControls()
+            }
+            sync.onRemoteZoomChange = { zoom in
+                camera.setRemoteZoom(zoom)
+                sendRemoteControls()
+            }
             camera.onLiveFrame = { jpeg in
                 DispatchQueue.main.async { sync.sendLiveFrame(jpeg) }
             }
             sync.cameraIsOpen = true
+            sendRemoteControls()
         }
     }
 
@@ -453,7 +486,7 @@ struct CaptureView: View {
 
     private var studioButton: some View {
         Button {
-            link.sheet = .connection
+            link.openConnection()
         } label: {
             HStack(spacing: 6) {
                 Circle()
@@ -624,7 +657,7 @@ struct CaptureView: View {
     /// Opens the Studio / AutoRig menu. It never takes a photo.
     private var rigButton: some View {
         Button {
-            link.sheet = .connection
+            link.openConnection()
         } label: {
             dockLabel(
                 sync.isConnected ? "Rig Sync" : "Pair",

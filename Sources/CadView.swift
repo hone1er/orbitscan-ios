@@ -18,6 +18,9 @@ struct CadView: View {
     @State private var confirmCancel = false
     @State private var shared: SharedFile?
     @State private var startingOver = false
+    /// Off each time, because photos show more than the part.
+    @State private var includeScanPhotos = false
+    @State private var scanPhotoCount = 8
     @State private var zoomed: ZoomedPicture?
 
     private static let materials = ["PLA", "PETG", "ABS", "ASA", "TPU", "Nylon"]
@@ -66,6 +69,18 @@ struct CadView: View {
             } footer: {
                 if !hasRealSize { Text("Set the real size of the model first. The CAD model is built to exact dimensions.") }
             }
+            if hasPhotos {
+                Section {
+                    Toggle("Include scan photos", isOn: $includeScanPhotos)
+                    if includeScanPhotos {
+                        Picker("Angles to send", selection: $scanPhotoCount) {
+                            ForEach([4, 8, 12, 16], id: \.self) { Text("\($0)").tag($0) }
+                        }
+                    }
+                } footer: {
+                    Text("Optional. The AI can often rebuild fine details more accurately with 4–16 photos from front, sides, back, and different heights. Leave off to send mesh renders only.")
+                }
+            }
             Section {
                 Button { start(plan) } label: {
                     HStack {
@@ -86,6 +101,8 @@ struct CadView: View {
             }
         }
     }
+
+    private var hasPhotos: Bool { (store.project?.photos.count ?? 0) > 0 }
 
     private var hasRealSize: Bool { store.project?.model?.hasRealSize ?? false }
 
@@ -178,12 +195,18 @@ struct CadView: View {
     private func privacyNote(_ plan: CadPlan) -> String {
         if plan.waitsForAgent { return "Studio prepares everything, then waits for an AI agent that you start on your Mac." }
         if plan.isLocal { return "Runs on your Mac. Nothing about the scan is sent anywhere." }
+        if hasPhotos && includeScanPhotos {
+            return "Mesh views, measurements, and up to \(scanPhotoCount) scan photos are sent to \(plan.provider?.name ?? "the AI"). It may charge your account for this."
+        }
         return "Pictures and measurements of the scan are sent to \(plan.provider?.name ?? "the AI"). It may charge your account for this."
     }
 
     private func start(_ plan: CadPlan) {
         Task {
-            if await store.startCad(plan, material: material, notes: notes.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            if await store.startCad(
+                plan, material: material, notes: notes.trimmingCharacters(in: .whitespacesAndNewlines),
+                includeScanPhotos: hasPhotos && includeScanPhotos, scanPhotoCount: scanPhotoCount
+            ) {
                 startingOver = false
             }
         }

@@ -136,8 +136,11 @@ struct ProjectsView: View {
             if canShootOffline { Text(offlineNote) }
         } actions: {
             if canShootOffline { offlineCamera.buttonStyle(.bordered) }
-            Button("Scan Studio's QR Code") { link.sheet = .scanner }.buttonStyle(.borderedProminent)
-            Button("Connect Another Way") { link.sheet = .connection }
+            Button("Scan Studio's QR Code") { link.openScanner() }.buttonStyle(.borderedProminent)
+            if needsSignIn(sync) {
+                Button("Sign In with API Token") { link.openSignInOrConnection() }.buttonStyle(.bordered)
+            }
+            Button("Connect Another Way") { link.openConnection() }
         }
     }
 
@@ -159,7 +162,7 @@ struct StudioStatusButton: View {
     @ObservedObject var link: StudioLink
 
     var body: some View {
-        Button { link.sheet = .connection } label: {
+        Button { link.openConnection() } label: {
             HStack(spacing: 6) {
                 Circle().fill(sync.studioReady ? Color.green : Color.orange).frame(width: 8, height: 8)
                 Text(sync.studioReady ? "Studio" : (sync.wantsConnection ? "Connecting…" : "Connect")).font(.subheadline)
@@ -168,6 +171,11 @@ struct StudioStatusButton: View {
         .accessibilityLabel(sync.studioReady ? "Connected to Studio" : "Not connected to Studio")
         .accessibilityHint("Opens the connection menu")
     }
+}
+
+/// Studio answered, wants a token, and the app has stopped trying without one.
+private func needsSignIn(_ sync: OrbitSyncManager) -> Bool {
+    sync.authRequired && !sync.studioReady && !sync.wantsConnection
 }
 
 struct ReconnectRow: View {
@@ -183,6 +191,8 @@ struct ReconnectRow: View {
             Spacer()
             if sync.wantsConnection {
                 ProgressView()
+            } else if needsSignIn(sync) {
+                Button("Sign In with API Token") { link.openSignInOrConnection() }.buttonStyle(.bordered)
             } else {
                 Button("Connect") { link.connect() }.buttonStyle(.bordered)
             }

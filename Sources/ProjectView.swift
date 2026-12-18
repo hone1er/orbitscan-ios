@@ -370,7 +370,10 @@ private struct ImproveSection: View {
     @ObservedObject var store: StudioStore
     let project: ProjectDetail
 
+    @State private var confirmRevert = false
+
     private var isCleaned: Bool { project.files.contains { $0.kind == .cleaned } }
+    private var isEdited: Bool { project.files.contains { $0.kind == .edited } }
 
     var body: some View {
         Section {
@@ -386,6 +389,18 @@ private struct ImproveSection: View {
                 }
             }
             .disabled(store.busy.contains(.cleanup) || project.build.status == .running)
+            if isCleaned {
+                Button(role: .destructive) { confirmRevert = true } label: {
+                    Label("Revert to Original Scan", systemImage: "arrow.uturn.backward")
+                }
+                .disabled(store.busy.contains(.cleanup) || project.build.status == .running)
+                .confirmationDialog("Remove the cleaned version?", isPresented: $confirmRevert, titleVisibility: .visible) {
+                    Button("Revert to Original Scan", role: .destructive) { Task { await store.revertCleanUp() } }
+                } message: {
+                    Text("Your original scan is kept, and you can clean it up again later."
+                         + (isEdited ? " Edits you made to the model are kept too." : ""))
+                }
+            }
             NavigationLink(value: Screen.cad) {
                 Label {
                     VStack(alignment: .leading, spacing: 2) {
@@ -413,13 +428,21 @@ private struct ShareSection: View {
 
     @State private var shared: SharedFile?
     @State private var openedOnMac = false
+    /// The version the user chose. Without one, the best is used.
+    @State private var selectedKind: ModelFile.Kind?
 
+    private var selectedFile: ModelFile? { project.files.first { $0.kind == selectedKind } ?? project.bestFile }
     private var isBusy: Bool { store.busy.contains(.share) }
-    private var canShare: Bool { model.hasRealSize && project.bestFile != nil && project.build.status != .running }
+    private var canShare: Bool { model.hasRealSize && selectedFile != nil && project.build.status != .running }
 
     var body: some View {
         Section {
-            if let file = project.bestFile {
+            if project.files.count > 1 {
+                Picker("Version", selection: Binding(get: { selectedFile?.kind }, set: { selectedKind = $0 })) {
+                    ForEach(project.files) { Text($0.kind == .scan ? "Original Scan" : $0.title).tag(Optional($0.kind)) }
+                }
+                .disabled(isBusy)
+            } else if let file = selectedFile {
                 LabeledContent("Version", value: file.title)
             }
             if !store.printers.isEmpty {
@@ -436,19 +459,25 @@ private struct ShareSection: View {
                     .font(.subheadline)
                     .foregroundStyle(model.fits == false ? Color.orange : Color.green)
             }
-            Button { share(project.bestFile?.path, "stl") } label: {
+            Button { share(selectedFile?.path, "stl") } label: {
                 WideLabel(title: "Share for Printing", icon: "square.and.arrow.up", isBusy: isBusy)
             }
             .stepButton(isNext: NextStep.of(project) == .useModel)
             .disabled(!canShare || isBusy)
             .sheet(item: $shared) { ActivitySheet(url: $0.url) }
+            .onChange(of: project.id) { selectedKind = nil }
+            .onChange(of: project.files) { _, files in
+                // A choice that is gone must not come back by itself with the next clean-up.
+                if files.count < 2 || !files.contains(where: { $0.kind == selectedKind }) { selectedKind = nil }
+            }
+            .onChange(of: [project.id, project.modelVersion, selectedFile?.path]) { openedOnMac = false }
             if let stepPath = project.stepPath {
                 Button { share(stepPath, "step") } label: { Label("Share Editable CAD (STEP)", systemImage: "square.and.pencil") }
                     .disabled(!canShare || isBusy)
             }
             if !store.studioSlicers.isEmpty {
                 Button {
-                    Task { openedOnMac = await store.openInSlicerOnMac() }
+                    Task { openedOnMac = await store.openInSlicerOnMac(version: selectedFile?.kind) }
                 } label: {
                     Label(openedOnMac ? "Opened on Your Mac" : "Open in Slicer on Your Mac", systemImage: "desktopcomputer")
                 }

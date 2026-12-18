@@ -179,7 +179,22 @@ struct ScanModel: Equatable {
 
 /// A model file that can be looked at and shared.
 struct ModelFile: Identifiable, Equatable {
-    enum Kind: String { case scan, stitched, cleaned, cad }
+    /// Named as Studio names them when it is asked for one version.
+    enum Kind: String {
+        case scan, stitched, cleaned, edited, cad
+
+        /// What Studio calls the step a file came from.
+        init?(source: String?) {
+            switch source {
+            case "metrology": self = .scan
+            case "dual_pass_stitch": self = .stitched
+            case "cad_cleanup": self = .cleaned
+            case "mesh_edit": self = .edited
+            case "cad_rebuild": self = .cad
+            default: return nil
+            }
+        }
+    }
 
     let kind: Kind
     let path: String
@@ -190,6 +205,7 @@ struct ModelFile: Identifiable, Equatable {
         case .scan: return "Scan"
         case .stitched: return "Both sides"
         case .cleaned: return "Cleaned"
+        case .edited: return "Edited"
         case .cad: return "CAD"
         }
     }
@@ -240,13 +256,7 @@ struct ProjectDetail: Equatable {
 
         let handoff = json["pipeline_handoff"]
         if let path = handoff["best_stl"]["url"].string {
-            let kind: ModelFile.Kind
-            switch handoff["best_stl"]["source"].string {
-            case "cad_rebuild": kind = .cad
-            case "cad_cleanup": kind = .cleaned
-            case "dual_pass_stitch": kind = .stitched
-            default: kind = .scan
-            }
+            let kind = ModelFile.Kind(source: handoff["best_stl"]["source"].string) ?? .scan
             let best = ModelFile(kind: kind, path: path)
             if !files.contains(where: { $0.kind == kind }) { files.append(best) }
             bestFile = best

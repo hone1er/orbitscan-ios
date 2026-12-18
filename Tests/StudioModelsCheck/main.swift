@@ -48,6 +48,15 @@ let sized = project(sharp: 30, extra: #""metrology":{"calibrated":true,\#(dims)}
 check(NextStep.of(sized) == .useModel, "a sized model is ready to use")
 check(sized.model?.size?.text == "10.0 × 20.0 × 30.1 mm", "sizes are shown with one decimal")
 check(sized.files.map(\.kind) == [.scan, .cleaned] && sized.bestFile?.kind == .cleaned, "cleaned model is listed and preferred")
+let editedBest = #""pipeline_handoff":{"best_stl":{"url":"/api/edited.stl","source":"mesh_edit"}}"#
+let edited = project(extra: #""metrology":{"calibrated":true,\#(dims)},"cad_cleanup":{"ok":true},\#(editedBest)"#)
+check(edited.files.map(\.kind) == [.scan, .cleaned, .edited] && edited.bestFile == ModelFile(kind: .edited, path: "/api/edited.stl"),
+      "an edited model is its own version, not the scan")
+check(edited.files.first?.path.hasSuffix("calibrated_part_mm.stl") == true, "the original scan stays available next to it")
+for kind in [ModelFile.Kind.scan, .stitched, .cleaned, .edited, .cad] {
+    check(["scan", "stitched", "cleaned", "edited", "cad"].contains(kind.rawValue), "Studio knows the version \(kind.rawValue)")
+}
+check(ModelFile.Kind(source: "something_new") == nil, "an unknown source is not taken for a version")
 let imported = project(extra: #""metrology":{"calibrated":false,"calibration_method":"imported_mesh_native_units",\#(dims)}"#)
 check(imported.model?.hasRealSize == true, "an imported mesh already has its size")
 check(unsized.modelVersion != sized.modelVersion, "a changed model gets another version")

@@ -294,6 +294,15 @@ final class StudioStore: ObservableObject {
         }
     }
 
+    /// Remove the cleaned version. The scan it was made from stays.
+    func revertCleanUp() async {
+        await run(.cleanup) {
+            guard let path = self.openPath else { return }
+            _ = try await self.sync.request("DELETE", path + "/cad-cleanup", timeout: 60)
+            await self.loadProject()
+        }
+    }
+
     // MARK: - CAD
 
     func loadCad() async {
@@ -500,12 +509,17 @@ final class StudioStore: ObservableObject {
         }
     }
 
-    func openInSlicerOnMac() async -> Bool {
+    /// Without a version, Studio opens the one it thinks is best.
+    func openInSlicerOnMac(version: ModelFile.Kind? = nil) async -> Bool {
         await run(.share) {
             guard let path = self.openPath else { return }
-            let reply = JSON(data: try await self.sync.request("POST", path + "/open-in-slicer", timeout: 60))
+            let reply = JSON(data: try await self.sync.request("POST", path + "/open-in-slicer", body: version.map { ["version": $0.rawValue] }, timeout: 60))
             guard reply["launched"].bool else {
                 throw OrbitSyncManager.StudioError.refused(0, reply["message"].string ?? "The slicer did not open on your Mac.")
+            }
+            // An older Studio does not know about versions and opens the best one.
+            if let version, let opened = ModelFile.Kind(source: reply["source"].string), opened != version {
+                throw OrbitSyncManager.StudioError.refused(0, "Studio opened another version of this model in the slicer. Update Studio on your Mac to choose the version, or use Share for Printing.")
             }
         }
     }

@@ -538,6 +538,12 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         let host = Self.normalizedHost(URLComponents(string: base)?.host ?? "")
         // The certificate was verified a moment ago, so this is the key of the Studio that answered.
         let studio = studioIdentity(host: host)
+        // Never store or send a token when Studio does not ask for one.
+        guard needsAuth else {
+            _ = takePendingToken(host: host, studio: studio)
+            completion(.ok)
+            return
+        }
         if let staged = takePendingToken(host: host, studio: studio) {
             apiToken = staged.token
             tokenStudio = studio
@@ -546,11 +552,6 @@ final class OrbitSyncManager: NSObject, ObservableObject {
                 TokenStore.delete(studio: studio)
                 savedTokenRevision += 1
             }
-        }
-        // Never send a token to a Studio that does not ask for one.
-        guard needsAuth else {
-            completion(.ok)
-            return
         }
         if token(forHost: host).isEmpty, let kept = TokenStore.read(studio: studio) {
             apiToken = kept

@@ -13,6 +13,9 @@ enum CaptureSensorMode: String, CaseIterable, Identifiable {
     case frontTrueDepth = "Front TrueDepth IR"
 
     var id: String { rawValue }
+
+    /// For the screen. The raw value is sent to Studio with each photo.
+    var title: String { self == .rear48MP ? "Rear" : "Front TrueDepth" }
 }
 
 /// Device orientation and gravity vector captured from CoreMotion for photogrammetry alignment.
@@ -24,11 +27,15 @@ struct MotionTelemetry: Equatable {
     var rollDeg: Double = 0
     var yawDeg: Double = 0
     var tiltElevationDeg: Int = 0
+    /// How the phone is held, as the rear camera's turn angle. Only for the level on screen: Studio gets the raw values.
+    var uprightAngle: Int = 90
 
-    /// True when the phone roll is within ±2.5° of level.
-    var isRollLevel: Bool {
-        abs(rollDeg) <= 2.5
+    /// How far the picture leans, whichever way the phone is held.
+    var horizonRollDeg: Double {
+        Horizon.rollDeg(gravityX: gravityX, gravityY: gravityY, uprightAngle: uprightAngle)
     }
+
+    var isHorizonLevel: Bool { Horizon.isLevel(horizonRollDeg) }
 
     func toJSONDictionary() -> [String: Any] {
         [
@@ -62,6 +69,9 @@ struct CameraCaptureMetadata {
     let isProRAW: Bool
     let lidarAvailable: Bool
     let resolution: String
+    /// Filled in when the camera takes the photo, because a lens change can come between the press and the photo.
+    var zoomFactor: Double = 1
+    var lens = CameraLens.wide
 
     func toJSONString() -> String? {
         let dict: [String: Any] = [
@@ -72,6 +82,8 @@ struct CameraCaptureMetadata {
             "pro_raw": isProRAW,
             "lidar_available": lidarAvailable,
             "resolution": resolution,
+            "zoom_factor": round(zoomFactor * 100) / 100,
+            "lens": lens.rawValue,
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: dict),
               let text = String(data: data, encoding: .utf8) else {
@@ -92,6 +104,12 @@ struct CapturedPhotoPayload {
     let cameraMeta: String?
 }
 
+/// A short message for the viewfinder.
+struct CameraNotice: Equatable {
+    let id = UUID()
+    let text: String
+}
+
 /// Native AVFoundation + CoreMotion camera controller supporting 48MP HEIF/ProRAW,
 /// manual ISO/shutter/focus/white-balance lock, optional LiDAR/TrueDepth depth maps,
 /// and 3-plane macro focus bracketing.
@@ -103,7 +121,10 @@ final class PrecisionCameraController: NSObject, ObservableObject {
     @Published var whiteBalanceLocked = false
     @Published var proRAWSupported = false
     @Published var useAppleProRAW = false
+    /// Depth works right now, with this lens and zoom.
     @Published var lidarAvailable = false
+    /// This camera can measure depth, at least with its main lens.
+    @Published private(set) var depthHardwarePresent = false
     /// Off by default: full-resolution photos give more surface detail, and the calibration mat gives the size.
     @Published var depthCaptureEnabled = UserDefaults.standard.bool(forKey: depthStorageKey) {
         didSet {
@@ -124,6 +145,18 @@ final class PrecisionCameraController: NSObject, ObservableObject {
     @Published var torchAvailable = false
     @Published var lastResolution = "--"
     @Published var lastStatus = "Idle"
+    @Published private(set) var notice: CameraNotice?
+
+    // Lens and zoom
+    /// What the user reads: 1 is the main camera's full view.
+    @Published private(set) var zoomFactor = 1.0
+    @Published private(set) var activeLens = CameraLens.wide
+    @Published private(set) var zoomStops = CameraZoom.mainStops(lens: .wide, limit: 2)
+    @Published private(set) var isSwitchingLens = false
+    @Published private(set) var framing = loadFraming()
+
+    /// False on the ultra wide and telephoto lenses. The saved LiDAR choice stays as it is.
+    var depthSupportedOnCurrentLens: Bool { activeLens.hasDepthSensor }
 
     // Manual camera parameters (synchronized with active AVCaptureDevice)
     @Published var currentISO: Float = 100
@@ -155,13 +188,68 @@ final class PrecisionCameraController: NSObject, ObservableObject {
     private let videoOutput = AVCaptureVideoDataOutput()
     private let liveQueue = DispatchQueue(label: "org.orbitscan.ios.camera.live", qos: .utility)
     private let liveContext = CIContext(options: [.cacheIntermediates: false])
+    // Main queue only.
     private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+    private var rotationWatchers: [NSKeyValueObservation] = []
+    private weak var previewLayer: AVCaptureVideoPreviewLayer?
+    private var lensZoomLimit = 4.0
+    /// The main lens's zoom, kept while another lens or the front camera is used.
+    private var mainLensZoom = 1.0
+
     private var liveWanted = false        // sessionQueue
     private var liveInterval = 0.125      // liveQueue
     private var lastLiveFrameTime = 0.0   // liveQueue
     private var liveRotation = 90         // liveQueue
 
-    private var activeDevice: AVCaptureDevice?
+    /// Read and written on more than one queue.
+    private struct Shared {
+        var device: AVCaptureDevice?
+        var captureRotationAngle: CGFloat = 90
+        /// The newest zoom asked for. Pinching asks faster than the camera answers, so older ones are skipped.
+        var wantedZoom: (lens: CameraLens, lensZoom: Double)?
+    }
+    private let shared = OSAllocatedUnfairLock(uncheckedState: Shared())
+    private var activeDevice: AVCaptureDevice? {
+        get { shared.withLockUnchecked { $0.device } }
+        set { shared.withLockUnchecked { $0.device = newValue } }
+    }
+    private var captureRotationAngle: CGFloat {
+        get { shared.withLockUnchecked { $0.captureRotationAngle } }
+        set { shared.withLockUnchecked { $0.captureRotationAngle = newValue } }
+    }
+
+    // sessionQueue only.
+    private var lensInUse = CameraLens.wide
+    private var lensZoom = 1.0
+    private var depthOnLens = false
+    private var depthIsOn = false
+    private var depthRule = DepthZoomRule.fullViewOnly
+    private var bracketRotationAngle: CGFloat?
+
+    /// The zooms of the rear lenses, 1 being the main one. The lenses of a phone never change, so look once.
+    private static let rearLensZooms: [CameraLens: Double] = {
+        let found = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [
+                .builtInUltraWideCamera, .builtInTelephotoCamera,
+                .builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera,
+            ],
+            mediaType: .video, position: .back
+        ).devices
+        func device(_ type: AVCaptureDevice.DeviceType) -> AVCaptureDevice? { found.first { $0.deviceType == type } }
+        let combined = device(.builtInTripleCamera) ?? device(.builtInDualWideCamera) ?? device(.builtInDualCamera)
+        let zooms = CameraZoom.lensZooms(
+            switchPoints: combined?.virtualDeviceSwitchOverVideoZoomFactors.map(\.doubleValue) ?? [],
+            hasUltraWide: device(.builtInUltraWideCamera) != nil,
+            hasTelephoto: device(.builtInTelephotoCamera) != nil
+        )
+        var lenses: [CameraLens: Double] = [.wide: 1]
+        lenses[.ultraWide] = zooms.ultraWide
+        lenses[.telephoto] = zooms.telephoto
+        return lenses
+    }()
+    private static let rearHasLiDAR = AVCaptureDevice.default(.builtInLiDARDepthCamera, for: .video, position: .back) != nil
+    private static func fullViewZoom(of lens: CameraLens) -> Double { rearLensZooms[lens] ?? 1 }
+
     private var fullPhotoDimensions: CMVideoDimensions?
     private var lastDepthSampleTime: CFTimeInterval = 0
     private var telemetryTimer: Timer?
@@ -169,7 +257,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
     /// How the phone was held and set at the moment of the press.
     private struct CaptureSnapshot {
         let motion: MotionTelemetry
-        let camera: CameraCaptureMetadata
+        var camera: CameraCaptureMetadata
     }
 
     private let pipeline = CapturePipeline<CaptureSnapshot>(maxInFlight: maxInFlightCaptures)
@@ -205,18 +293,74 @@ final class PrecisionCameraController: NSObject, ObservableObject {
                 pitchDeg: dm.attitude.pitch * radToDeg,
                 rollDeg: dm.attitude.roll * radToDeg,
                 yawDeg: dm.attitude.yaw * radToDeg,
-                tiltElevationDeg: elev
+                tiltElevationDeg: elev,
+                uprightAngle: Horizon.uprightAngle(
+                    cameraAngle: Double(self.captureRotationAngle), isFront: self.activeLens == .front
+                )
             )
         }
     }
 
     func configure(mode: CaptureSensorMode) {
-        DispatchQueue.main.async {
+        onMain {
             self.sensorMode = mode
+            let lens: CameraLens = mode == .rear48MP ? .wide : .front
+            self.setUp(lens: lens, lensZoom: lens == .wide ? self.mainLensZoom : 1, onlyWhenIdle: false)
         }
+    }
+
+    private static func device(for lens: CameraLens) -> AVCaptureDevice? {
+        switch lens {
+        case .wide:
+            return .default(.builtInLiDARDepthCamera, for: .video, position: .back)
+                ?? .default(.builtInWideAngleCamera, for: .video, position: .back)
+        case .ultraWide: return .default(.builtInUltraWideCamera, for: .video, position: .back)
+        case .telephoto: return .default(.builtInTelephotoCamera, for: .video, position: .back)
+        case .front:
+            return .default(.builtInTrueDepthCamera, for: .video, position: .front)
+                ?? .default(.builtInWideAngleCamera, for: .video, position: .front)
+        }
+    }
+
+    /// Main queue. Connects the session to a lens. With `onlyWhenIdle`, photos still being taken keep the old lens.
+    private func setUp(lens: CameraLens, lensZoom: Double, onlyWhenIdle: Bool) {
+        let previousLens = activeLens
+        let previousZoom = zoomFactor
+        let restoreTorch = onlyWhenIdle && torchEnabled
+        isSwitchingLens = true
+        activeLens = lens
+        zoomFactor = lensZoom * Self.fullViewZoom(of: lens)
 
         sessionQueue.async { [weak self] in
             guard let self = self else { return }
+            func giveUp(_ text: String) {
+                DispatchQueue.main.async {
+                    self.activeLens = previousLens
+                    self.zoomFactor = previousZoom
+                    self.isSwitchingLens = false
+                    self.show(text)
+                }
+            }
+            if onlyWhenIdle, self.pipeline.inFlightCount > 0 {
+                giveUp(Self.stillSaving)
+                return
+            }
+            guard let cam = Self.device(for: lens), let input = try? AVCaptureDeviceInput(device: cam) else {
+                if onlyWhenIdle {
+                    giveUp("This lens is not available right now.")
+                    return
+                }
+                DispatchQueue.main.async {
+                    self.lastStatus = "Camera unavailable"
+                    self.lidarAvailable = false
+                    self.depthHardwarePresent = false
+                    self.isSwitchingLens = false
+                    self.isRunning = false
+                }
+                return
+            }
+            let hasDepthHardware = cam.deviceType == .builtInLiDARDepthCamera || cam.deviceType == .builtInTrueDepthCamera
+
             self.session.beginConfiguration()
             self.session.sessionPreset = .photo
 
@@ -227,47 +371,29 @@ final class PrecisionCameraController: NSObject, ObservableObject {
                 self.session.removeOutput(output)
             }
 
-            let device: AVCaptureDevice?
-            var hasDepthHardware = false
-            switch mode {
-            case .rear48MP:
-                if let lidarCam = AVCaptureDevice.default(.builtInLiDARDepthCamera, for: .video, position: .back) {
-                    device = lidarCam
-                    hasDepthHardware = true
-                } else {
-                    device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
-                    hasDepthHardware = false
-                }
-            case .frontTrueDepth:
-                if let trueDepth = AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front) {
-                    device = trueDepth
-                    hasDepthHardware = true
-                } else {
-                    device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
-                    hasDepthHardware = false
-                }
-            }
-
-            guard let cam = device, let input = try? AVCaptureDeviceInput(device: cam) else {
+            guard self.session.canAddInput(input) else {
                 self.session.commitConfiguration()
                 DispatchQueue.main.async {
-                    self.lastStatus = "Camera unavailable for \(mode.rawValue)"
-                    self.lidarAvailable = false
-                    self.isRunning = false
+                    guard onlyWhenIdle else {
+                        self.lastStatus = "Camera unavailable"
+                        self.isSwitchingLens = false
+                        self.isRunning = false
+                        return
+                    }
+                    self.show("This lens is not available right now.")
+                    self.setUp(lens: .wide, lensZoom: self.mainLensZoom, onlyWhenIdle: false)
                 }
                 return
             }
-
+            self.session.addInput(input)
             self.activeDevice = cam
-
-            if self.session.canAddInput(input) {
-                self.session.addInput(input)
-            }
+            self.lensInUse = lens
+            self.lensZoom = 1
+            Self.startFresh(cam)
 
             var resolvedDimText = "--"
             var resolvedDimensions: CMVideoDimensions?
             var proRAWReady = false
-            var photoDepthSupported = false
 
             if self.session.canAddOutput(self.photoOutput) {
                 self.session.addOutput(self.photoOutput)
@@ -282,11 +408,6 @@ final class PrecisionCameraController: NSObject, ObservableObject {
                     self.photoOutput.maxPhotoDimensions = maxDim
                     resolvedDimText = "\(maxDim.width)×\(maxDim.height)"
                     resolvedDimensions = maxDim
-                }
-
-                if self.photoOutput.isDepthDataDeliverySupported {
-                    self.photoOutput.isDepthDataDeliveryEnabled = true
-                    photoDepthSupported = true
                 }
 
                 if self.photoOutput.isAppleProRAWSupported {
@@ -305,25 +426,27 @@ final class PrecisionCameraController: NSObject, ObservableObject {
                 self.videoOutput.connection(with: .video)?.isEnabled = self.liveWanted
             }
 
-            // Optional live LiDAR / TrueDepth depth stream (gracefully skipped on non-Pro iPhones)
-            if hasDepthHardware, self.session.canAddOutput(self.depthDataOutput) {
-                self.session.addOutput(self.depthDataOutput)
-                self.depthDataOutput.isFilteringEnabled = true
-                self.depthDataOutput.setDelegate(self, callbackQueue: self.depthQueue)
-                if let conn = self.depthDataOutput.connection(with: .depthData) {
-                    conn.isEnabled = true
-                }
-            }
+            // Optional LiDAR / TrueDepth depth (gracefully skipped on non-Pro iPhones)
+            self.depthOnLens = hasDepthHardware && self.photoOutput.isDepthDataDeliverySupported
+            self.depthRule = Self.depthRule(for: cam)
+            let zoom = CameraZoom.clamped(lensZoom, limit: Double(cam.activeFormat.videoMaxZoomFactor))
+            self.setDepthDelivery(self.depthOnLens && self.depthRule.allows(1) && self.depthRule.allows(zoom))
 
             self.enableFastCapture()
             self.session.commitConfiguration()
+            // The format is final only now, so read its limits again.
+            self.depthRule = Self.depthRule(for: cam)
+            self.applyZoom(zoom)
 
             let fmt = cam.activeFormat
             let minIsoVal = fmt.minISO
             let maxIsoVal = min(fmt.maxISO, 6400)
             let minExp = max(1.0 / 8000.0, CMTimeGetSeconds(fmt.minExposureDuration))
             let maxExp = min(0.5, CMTimeGetSeconds(fmt.maxExposureDuration))
+            let maxZoom = Double(fmt.videoMaxZoomFactor)
             let hasTorch = cam.hasTorch && cam.isTorchAvailable
+            let depthOnLens = self.depthOnLens
+            let lensZooms = Self.rearLensZooms
 
             if !self.session.isRunning {
                 self.session.startRunning()
@@ -335,12 +458,16 @@ final class PrecisionCameraController: NSObject, ObservableObject {
                 if !proRAWReady {
                     self.useAppleProRAW = false
                 }
-                self.lidarAvailable = hasDepthHardware && photoDepthSupported
+                self.depthHardwarePresent = depthOnLens || (!lens.hasDepthSensor && Self.rearHasLiDAR)
                 self.fullPhotoDimensions = resolvedDimensions
                 self.updateResolution()
-                if !self.lidarAvailable {
-                    self.liveCenterDepthMeters = nil
-                }
+                self.lensZoomLimit = maxZoom
+                self.zoomStops = lens == .front
+                    ? CameraZoom.mainStops(lens: .front, limit: maxZoom)
+                    : CameraZoom.rearStops(
+                        ultraWide: lensZooms[.ultraWide], telephoto: lensZooms[.telephoto],
+                        wideLimit: lens == .wide ? maxZoom : 2
+                    )
                 self.minISO = minIsoVal
                 self.maxISO = max(minIsoVal + 1, maxIsoVal)
                 self.minShutterSeconds = minExp
@@ -350,15 +477,281 @@ final class PrecisionCameraController: NSObject, ObservableObject {
                 self.exposureLocked = false
                 self.focusLocked = false
                 self.whiteBalanceLocked = false
+                self.isSwitchingLens = false
                 self.isRunning = self.session.isRunning
                 self.lastStatus = self.lidarAvailable && self.depthCaptureEnabled
                     ? "Ready (\(self.lastResolution) + LiDAR)"
                     : "Ready (\(self.lastResolution))"
-                self.rotationCoordinator = AVCaptureDevice.RotationCoordinator(device: cam, previewLayer: nil)
+                if restoreTorch { self.setTorch(enabled: true) }
+                self.followRotation()
                 self.syncLiveCameraReadouts()
                 self.startTelemetryTimer()
             }
         }
+    }
+
+    /// A lens keeps its settings from the last time it was used. Start from automatic, as the screen shows.
+    private static func startFresh(_ device: AVCaptureDevice) {
+        guard (try? device.lockForConfiguration()) != nil else { return }
+        device.videoZoomFactor = 1
+        let center = CGPoint(x: 0.5, y: 0.5)
+        if device.isFocusPointOfInterestSupported { device.focusPointOfInterest = center }
+        if device.isFocusModeSupported(.continuousAutoFocus) { device.focusMode = .continuousAutoFocus }
+        if device.isExposurePointOfInterestSupported { device.exposurePointOfInterest = center }
+        if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
+        if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) { device.whiteBalanceMode = .continuousAutoWhiteBalance }
+        device.unlockForConfiguration()
+    }
+
+    // MARK: - Lens and zoom
+
+    private static let stillSaving = "Still saving the last photos. Try again in a moment."
+
+    private var noticeTime = 0.0
+
+    private func show(_ text: String) {
+        lastStatus = text
+        // Pinching can fail many times a second. Say it once.
+        guard notice?.text != text || CACurrentMediaTime() - noticeTime > 3 else { return }
+        notice = CameraNotice(text: text)
+        noticeTime = CACurrentMediaTime()
+    }
+
+    /// The zoom of the lens in use, counted from its own full view.
+    var currentLensZoom: Double { zoomFactor / Self.fullViewZoom(of: activeLens) }
+
+    /// A zoom button. Main queue, like everything about zoom that is not marked otherwise.
+    func select(_ stop: ZoomStop) {
+        guard !isCapturingBracket, !isSwitchingLens else { return }
+        let zoom = stop.zoom / Self.fullViewZoom(of: stop.lens)
+        if stop.lens == activeLens {
+            setLensZoom(zoom)
+        } else {
+            guard switchLens(to: stop.lens, lensZoom: zoom) else { return }
+        }
+        rememberZoomByHand()
+    }
+
+    /// Pinching. Call `rememberZoomByHand()` when the fingers lift.
+    func setLensZoom(_ zoom: Double) {
+        guard !isCapturingBracket else { return }
+        let lens = activeLens
+        let wanted = CameraZoom.clamped(zoom, limit: lensZoomLimit)
+        if lens == .wide { mainLensZoom = wanted }
+        let shown = wanted * Self.fullViewZoom(of: lens)
+        if shown != zoomFactor { zoomFactor = shown }
+        shared.withLockUnchecked { $0.wantedZoom = (lens, wanted) }
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            let next = self.shared.withLockUnchecked { shared in
+                defer { shared.wantedZoom = nil }
+                return shared.wantedZoom
+            }
+            guard let next, next.lens == self.lensInUse else { return }
+            self.applyZoom(next.lensZoom)
+        }
+    }
+
+    func rememberZoomByHand() {
+        guard sensorMode == .rear48MP else { return }
+        framing.zoomedByHand(to: mainLensZoom)
+        saveFraming()
+    }
+
+    @discardableResult
+    private func switchLens(to lens: CameraLens, lensZoom: Double) -> Bool {
+        guard !isCapturingBracket, inFlightCaptureCount == 0, !isShutterBusy else {
+            show(Self.stillSaving)
+            return false
+        }
+        if lens == .wide { mainLensZoom = lensZoom }
+        setUp(lens: lens, lensZoom: lensZoom, onlyWhenIdle: true)
+        return true
+    }
+
+    /// Use the main lens at this zoom. The front camera keeps its own.
+    private func frame(at zoom: Double) {
+        guard sensorMode == .rear48MP else {
+            mainLensZoom = zoom
+            return
+        }
+        if activeLens == .wide { setLensZoom(zoom) } else { switchLens(to: .wide, lensZoom: zoom) }
+    }
+
+    /// The camera shows this project. Sets its zoom once; after that the user decides.
+    func showProject(id: String, matPreset: String?, hasPhotos: Bool) {
+        let zoom = framing.open(projectId: id, matPreset: matPreset, hasPhotos: hasPhotos)
+        saveFraming()
+        if let zoom { frame(at: zoom) }
+    }
+
+    func chooseFraming(_ preset: FramingPreset) {
+        frame(at: framing.choose(preset))
+        saveFraming()
+    }
+
+    /// Set everything the preset decides, except the focus stack, which the caller owns.
+    func apply(_ preset: CameraPreset, isXL: Bool) {
+        guard !isCapturingBracket, !isSwitchingLens else { return }
+        useAppleProRAW = false
+        depthCaptureEnabled = preset.usesDepth(hasDepthSensor: Self.rearHasLiDAR)
+        resetToAuto()
+        chooseFraming(preset.framing(isXL: isXL))
+        if sensorMode != .rear48MP { configure(mode: .rear48MP) }
+    }
+
+    /// How the settings look now, to see which preset they match.
+    func settings(focusStack: Bool, isXL: Bool) -> CameraSettingsSnapshot {
+        CameraSettingsSnapshot(
+            isRear: sensorMode == .rear48MP, lens: activeLens, zoom: zoomFactor,
+            proRAW: useAppleProRAW && proRAWSupported, depth: depthCaptureEnabled, focusStack: focusStack,
+            exposureLocked: exposureLocked, focusLocked: focusLocked, whiteBalanceLocked: whiteBalanceLocked,
+            hasDepthSensor: depthHardwarePresent, isXL: isXL
+        )
+    }
+
+    private static let framingPresetKey = "orbitscan.framingPreset"
+    private static let framingMemoryKey = "orbitscan.framingByProject.v1"
+
+    private static func loadFraming() -> FramingMemory {
+        let defaults = UserDefaults.standard
+        if let data = defaults.data(forKey: framingMemoryKey),
+           let saved = try? JSONDecoder().decode(FramingMemory.self, from: data) { return saved }
+        return FramingMemory(preset: defaults.string(forKey: framingPresetKey).flatMap(FramingPreset.init) ?? .standard)
+    }
+
+    private func saveFraming() {
+        UserDefaults.standard.set(framing.preset.rawValue, forKey: Self.framingPresetKey)
+        if let data = try? JSONEncoder().encode(framing) { UserDefaults.standard.set(data, forKey: Self.framingMemoryKey) }
+    }
+
+    private static func depthRule(for device: AVCaptureDevice) -> DepthZoomRule {
+        let format = device.activeFormat
+        if #available(iOS 17.2, *) {
+            return DepthZoomRule(
+                ranges: format.supportedVideoZoomRangesForDepthDataDelivery.map { Double($0.lowerBound)...Double($0.upperBound) },
+                pausesOutside: format.zoomFactorsOutsideOfVideoZoomRangesForDepthDeliverySupported
+            )
+        }
+        // Before 17.2, iOS changes any other zoom to the nearest of these while depth is on.
+        return DepthZoomRule(
+            ranges: format.supportedVideoZoomFactorsForDepthDataDelivery.map { Double($0)...Double($0) },
+            pausesOutside: false
+        )
+    }
+
+    /// sessionQueue, between `beginConfiguration()` and `commitConfiguration()`.
+    private func setDepthDelivery(_ on: Bool) {
+        if photoOutput.isDepthDataDeliverySupported {
+            photoOutput.isDepthDataDeliveryEnabled = on
+        }
+        let isConnected = session.outputs.contains(depthDataOutput)
+        if on, !isConnected, session.canAddOutput(depthDataOutput) {
+            session.addOutput(depthDataOutput)
+            depthDataOutput.isFilteringEnabled = true
+            depthDataOutput.setDelegate(self, callbackQueue: depthQueue)
+            depthDataOutput.connection(with: .depthData)?.isEnabled = true
+        } else if !on, isConnected {
+            session.removeOutput(depthDataOutput)
+        }
+        depthIsOn = on && photoOutput.isDepthDataDeliveryEnabled
+    }
+
+    /// sessionQueue. Depth goes off before a zoom it does not support, and comes back afterwards.
+    private func applyZoom(_ wanted: Double) {
+        guard let cam = activeDevice else { return }
+        let clamped = CameraZoom.clamped(wanted, limit: Double(cam.activeFormat.videoMaxZoomFactor))
+        let zoom = depthOnLens ? depthRule.snapped(clamped) : clamped
+        let mustStop = depthIsOn && !depthRule.allows(zoom)
+        let canStart = depthOnLens && !depthIsOn && depthRule.delivers(at: zoom)
+        if mustStop || canStart, pipeline.inFlightCount > 0 {
+            // Changing depth now could lose photos that are still being saved.
+            publishZoom()
+            DispatchQueue.main.async { self.show(Self.stillSaving) }
+            return
+        }
+        if mustStop { changeDepthDelivery(false) }
+        do {
+            try cam.lockForConfiguration()
+            cam.videoZoomFactor = CGFloat(zoom)
+            cam.unlockForConfiguration()
+            lensZoom = zoom
+        } catch {
+            DispatchQueue.main.async { self.lastStatus = "Zoom error: \(error.localizedDescription)" }
+            publishZoom()
+        }
+        if canStart, depthRule.delivers(at: lensZoom) { changeDepthDelivery(true) }
+        publishDepthState()
+    }
+
+    private func changeDepthDelivery(_ on: Bool) {
+        session.beginConfiguration()
+        setDepthDelivery(on)
+        enableFastCapture()
+        session.commitConfiguration()
+    }
+
+    /// sessionQueue. Photos can carry a depth map right now.
+    private var depthWorksNow: Bool { depthIsOn && depthRule.delivers(at: lensZoom) }
+
+    /// The zoom could not be set: show the real one.
+    private func publishZoom() {
+        let (lens, zoom) = (lensInUse, lensZoom)
+        DispatchQueue.main.async {
+            guard self.activeLens == lens else { return }
+            self.zoomFactor = zoom * Self.fullViewZoom(of: lens)
+            if lens == .wide { self.mainLensZoom = zoom }
+        }
+    }
+
+    private func publishDepthState() {
+        let works = depthWorksNow
+        DispatchQueue.main.async {
+            if !works, self.liveCenterDepthMeters != nil { self.liveCenterDepthMeters = nil }
+            guard self.lidarAvailable != works else { return }
+            self.lidarAvailable = works
+            self.updateResolution()
+        }
+    }
+
+    // MARK: - Turning the phone
+
+    /// Call once the layer is on screen: iOS reports no angle for a layer outside a window.
+    func attachPreviewLayer(_ layer: AVCaptureVideoPreviewLayer) {
+        previewLayer = layer
+        followRotation()
+    }
+
+    func detachPreviewLayer(_ layer: AVCaptureVideoPreviewLayer) {
+        guard previewLayer === layer else { return }
+        previewLayer = nil
+        followRotation()
+    }
+
+    /// Main queue. Keeps the preview, the photos and the live view upright. Needed again for each lens and preview.
+    private func followRotation() {
+        rotationWatchers = []
+        rotationCoordinator = nil
+        guard let device = activeDevice else { return }
+        let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: previewLayer)
+        rotationCoordinator = coordinator
+        rotationWatchers = [
+            coordinator.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.initial, .new]) { [weak self] coordinator, _ in
+                let angle = coordinator.videoRotationAngleForHorizonLevelPreview
+                self?.onMain { self?.turnPreview(to: angle) }
+            },
+            coordinator.observe(\.videoRotationAngleForHorizonLevelCapture, options: [.initial, .new]) { [weak self] coordinator, _ in
+                guard let self else { return }
+                let angle = coordinator.videoRotationAngleForHorizonLevelCapture
+                self.captureRotationAngle = angle
+                self.liveQueue.async { self.liveRotation = Int(angle.rounded()) }
+            },
+        ]
+    }
+
+    private func turnPreview(to angle: CGFloat) {
+        guard let connection = previewLayer?.connection, connection.isVideoRotationAngleSupported(angle) else { return }
+        connection.videoRotationAngle = angle
     }
 
     /// Turn on the iOS 17 fast shutter features this camera supports. Call before `commitConfiguration()`, once
@@ -432,9 +825,6 @@ final class PrecisionCameraController: NSObject, ObservableObject {
 
     private func syncLiveCameraReadouts() {
         guard let dev = activeDevice else { return }
-        if let angle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture {
-            liveQueue.async { self.liveRotation = Int(angle.rounded()) }
-        }
         if !exposureLocked {
             currentISO = max(minISO, min(maxISO, dev.iso))
             let dur = CMTimeGetSeconds(dev.exposureDuration)
@@ -593,6 +983,46 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         }
     }
 
+    /// Focus, exposure and white balance back to automatic, looking at the middle of the picture.
+    func resetToAuto() {
+        guard let dev = activeDevice, !isCapturingBracket, (try? dev.lockForConfiguration()) != nil else { return }
+        let center = CGPoint(x: 0.5, y: 0.5)
+        if dev.isFocusPointOfInterestSupported { dev.focusPointOfInterest = center }
+        if dev.isExposurePointOfInterestSupported { dev.exposurePointOfInterest = center }
+        dev.unlockForConfiguration()
+        unlockExposure()
+        unlockFocus()
+        unlockWhiteBalance()
+        lastStatus = "Auto AE / AF / WB"
+    }
+
+    /// Tap to focus and expose. What the user locked stays locked, so a stray touch cannot spoil a turntable scan.
+    /// `point` is in the preview layer. Returns whether the camera reacts, so the caller can show where.
+    func focusAndExpose(atLayerPoint point: CGPoint) -> Bool {
+        guard let dev = activeDevice, let previewLayer, !isCapturingBracket, !isSwitchingLens else { return false }
+        if focusLocked && exposureLocked {
+            show("Focus and exposure are locked. Unlock them to focus by tapping.")
+            return false
+        }
+        let place = previewLayer.captureDevicePointConverted(fromLayerPoint: point)
+        let target = CGPoint(x: min(1, max(0, place.x)), y: min(1, max(0, place.y)))
+        guard (try? dev.lockForConfiguration()) != nil else { return false }
+        defer { dev.unlockForConfiguration() }
+        var reacts = false
+        // Setting the point does nothing by itself: the mode has to be set after it.
+        if !focusLocked, dev.isFocusPointOfInterestSupported, dev.isFocusModeSupported(.continuousAutoFocus) {
+            dev.focusPointOfInterest = target
+            dev.focusMode = .continuousAutoFocus
+            reacts = true
+        }
+        if !exposureLocked, dev.isExposurePointOfInterestSupported, dev.isExposureModeSupported(.continuousAutoExposure) {
+            dev.exposurePointOfInterest = target
+            dev.exposureMode = .continuousAutoExposure
+            reacts = true
+        }
+        return reacts
+    }
+
     /// Toggle or remotely set the rear LED torch (compatible with Studio's `set_torch` WS command).
     func setTorch(enabled: Bool) {
         guard let dev = activeDevice, dev.hasTorch, dev.isTorchAvailable else { return }
@@ -678,6 +1108,17 @@ final class PrecisionCameraController: NSObject, ObservableObject {
             return "Camera not ready. Try again."
         }
 
+        // All pictures of a focus stack are turned the same way, or they could not be combined.
+        let angle = inBracket ? bracketRotationAngle ?? captureRotationAngle : captureRotationAngle
+        if inBracket { bracketRotationAngle = angle }
+        if connection.videoRotationAngle != angle, connection.isVideoRotationAngleSupported(angle) {
+            connection.videoRotationAngle = angle
+        }
+
+        var snapshot = snapshot
+        snapshot.camera.lens = lensInUse
+        snapshot.camera.zoomFactor = lensZoom * Self.fullViewZoom(of: lensInUse)
+
         let settings = makePhotoSettings()
         // Accept last: from here on the photo is taken, so only real photos use a number.
         let accepted = pipeline.accept(
@@ -690,7 +1131,12 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         }
         if case .failure(let refusal) = accepted { return refusal.message }
 
-        if let started { DispatchQueue.main.async(execute: started) }
+        DispatchQueue.main.async {
+            let before = self.framing
+            self.framing.photoTaken()
+            if self.framing != before { self.saveFraming() }
+            started?()
+        }
         photoOutput.capturePhoto(with: settings, delegate: self)
         return nil
     }
@@ -718,7 +1164,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         let wanted: AVCapturePhotoOutput.QualityPrioritization = wantProRAW ? .quality : .balanced
         let highest = photoOutput.maxPhotoQualityPrioritization
         settings.photoQualityPrioritization = wanted.rawValue <= highest.rawValue ? wanted : highest
-        if depthCaptureEnabled && photoOutput.isDepthDataDeliveryEnabled {
+        if depthCaptureEnabled && depthWorksNow {
             settings.isDepthDataDeliveryEnabled = true
             settings.embedsDepthDataInPhoto = true
         }
@@ -754,6 +1200,11 @@ final class PrecisionCameraController: NSObject, ObservableObject {
             }
             return
         }
+        guard !isSwitchingLens else {
+            lastStatus = "Still changing the lens…"
+            completion(nil, [])
+            return
+        }
         guard let dev = activeDevice, dev.isLockingFocusWithCustomLensPositionSupported else {
             captureFullResolutionPhoto(shotId: shotId, started: started) { name, payload in
                 completion(name, payload.map { [$0.imageData] } ?? [])
@@ -784,6 +1235,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         started: (() -> Void)?,
         completion: @escaping (_ shotId: String?, _ images: [Data]) -> Void
     ) {
+        sessionQueue.async { self.bracketRotationAngle = nil }
         let restoreAuto = !focusLocked
         let prevPosition = dev.lensPosition
         var captured: [Data] = []

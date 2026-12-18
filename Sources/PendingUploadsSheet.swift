@@ -5,6 +5,8 @@ import SwiftUI
 struct PendingUploadsSheet: View {
     @ObservedObject var sync: OrbitSyncManager
     @ObservedObject var uploads: UploadQueue
+    /// Photos the camera is still saving. They are not in the queue yet.
+    var inFlightCount = 0
 
     @Environment(\.dismiss) private var dismiss
     @State private var confirmDelete = false
@@ -15,7 +17,9 @@ struct PendingUploadsSheet: View {
     }
 
     private var summary: String {
-        if uploads.items.isEmpty { return "Every photo is on your Mac." }
+        if uploads.items.isEmpty {
+            return inFlightCount > 0 ? "Keep the app open until they are saved." : "Every photo is on your Mac."
+        }
         if !sync.isConnected { return "These photos are safe on this iPhone. They send by themselves when Studio is back." }
         return uploads.holdReason ?? "Sending to your Mac…"
     }
@@ -25,6 +29,9 @@ struct PendingUploadsSheet: View {
             List {
                 Section {
                     LabeledContent("On your Mac", value: "\(sync.sessionFrameCount)")
+                    if inFlightCount > 0 {
+                        LabeledContent("Saving on this iPhone", value: "\(inFlightCount)")
+                    }
                     LabeledContent("Waiting on this iPhone", value: "\(uploads.items.count)")
                 } footer: {
                     Text(summary)

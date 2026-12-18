@@ -38,6 +38,10 @@ See [LICENSE](LICENSE) for the complete verbatim MPL-2.0 text.
 ## Native iOS Capabilities
 
 - **48MP HEIF & Apple ProRAW Pipeline:** Captures full native sensor resolution (`AVCapturePhotoOutput.maxPhotoDimensions`) — bypassing Mobile Safari's lower web-camera caps. When Apple ProRAW is enabled on Pro models, the app captures through the ProRAW pipeline and uploads the paired 48MP HEIC for direct OrbitScan Studio compatibility.
+- **Portrait and Landscape:** The camera works upright for handheld scans and on its side for the rig, with the controls at your thumb either way. Photos, live view and the level follow how the phone is held.
+- **Zoom and Lenses:** 1×, 1.5× and 2× buttons, pinch to zoom, and the ultra wide and telephoto lenses when the iPhone has them. The first zoom comes from the project's calibration mat (Standard 1.5×, Macro 2×, XL 1×). Your own choice is remembered per project, because one zoom per scan gives the best accuracy. LiDAR works on the main lens only, and the app says so on the others.
+- **One-Tap Camera Presets:** Turntable + Mat, Handheld (No Mat), and Small / Macro Part, plus a short explanation of when to use each setting.
+- **Tap to Focus and Expose:** Tap the part in the picture. Anything you locked stays locked.
 - **Manual Photogrammetry Lock & Sliders:** Lock or fine-tune **ISO**, **shutter speed**, **focus lens position**, and **white balance (Kelvin + tint)** so lighting and focus never drift across 360° turntable captures.
 - **LiDAR & TrueDepth Depth Maps (Gracefully Optional):** Captures float32 `AVDepthData` sidecars (`_depth.bin` + `_depth.json`) and live center-point distance (`AVCaptureDepthDataOutput`) on Pro / TrueDepth iPhones, while falling back cleanly on non-Pro iPhones. Off by default, because iOS limits photos to 12 MP while a depth map is attached. Turn it on when scanning without the calibration mat, where depth helps judge real-world size.
 - **Photos Are Never Lost:** Every photo is saved on the iPhone first and deleted only after Studio confirms it. If Wi-Fi drops, the cable is unplugged, or Studio restarts, you can keep shooting; the app reconnects by itself and sends what is waiting, without duplicates.
@@ -122,14 +126,15 @@ orbitscan-ios/
 │   ├── TokenStore.swift                  # Optional API token in the Keychain
 │   ├── UploadQueue.swift                 # Photos waiting to be sent
 │   ├── CaptureView.swift                 # Viewfinder, HUD, shutter & AutoRig sync dock
+│   ├── CameraFraming.swift               # Zoom, lens, depth limit, level and preset decisions (tested on a Mac)
 │   ├── CapturePipeline.swift             # Overlapping photos: fast shutter, shot numbers, timeouts
-│   ├── PrecisionCameraController.swift   # 48MP HEIF/ProRAW, manual AE/AF/WB, LiDAR depth, CoreMotion
+│   ├── PrecisionCameraController.swift   # 48MP HEIF/ProRAW, lenses and zoom, manual AE/AF/WB, LiDAR depth, CoreMotion
 │   ├── OrbitSyncManager.swift            # Auth, open-project following, uploads, WSS shutter, TOFU/SHA-256 TLS
 │   ├── StudioDiscoveryManager.swift      # Bonjour / mDNS auto-discovery via NWBrowser
 │   ├── QRScannerView.swift               # Native AVFoundation QR pairing scanner
 │   ├── ConnectionSheetView.swift         # Bonjour + QR + manual LAN pairing sheet
-│   ├── ManualCameraControlsSheet.swift   # Manual ISO, shutter, focus, white balance, ProRAW & LiDAR controls
-│   └── CameraOverlayComponents.swift     # Live bubble level, HUD badges & TLS verification sheet
+│   ├── ManualCameraControlsSheet.swift   # Camera settings: presets, framing, ISO, shutter, focus, white balance, ProRAW & LiDAR
+│   └── CameraOverlayComponents.swift     # Live bubble level, zoom buttons, HUD badges & TLS verification sheet
 ├── Info.plist                            # Camera, Local Network, Motion & Bonjour usage declarations
 ├── project.yml                           # XcodeGen build specification (iOS 17+, Swift 5.10)
 ├── LICENSE                               # Mozilla Public License 2.0 (verbatim)

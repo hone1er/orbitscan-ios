@@ -36,6 +36,8 @@ final class StudioStore: ObservableObject {
     struct PhotoNote: Equatable {
         let id: String
         let isRejected: Bool
+        /// Studio's own words for what is wrong with it.
+        var reason: String?
     }
 
     let sync: OrbitSyncManager
@@ -80,7 +82,8 @@ final class StudioStore: ObservableObject {
             if let photo = StudioPhoto(message["frame"]) {
                 lastPhotoNote = PhotoNote(
                     id: photo.id,
-                    isRejected: photo.isRejected
+                    isRejected: photo.isRejected,
+                    reason: photo.warnings.first
                 )
             }
             refreshSoon()

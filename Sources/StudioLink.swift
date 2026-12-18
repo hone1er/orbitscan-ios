@@ -68,13 +68,11 @@ final class StudioLink: ObservableObject {
         sync.connectToHub()
     }
 
-    func scanned(_ code: String) {
-        guard let payload = PairingPayload.parse(code) else {
-            sync.statusMessage = "That is not an OrbitScan Studio code"
-            sheet = .connection
-            return
-        }
+    /// False when it is some other code. The scanner stays open then, to try again.
+    func scanned(_ code: String) -> Bool {
+        guard let payload = PairingPayload.parse(code) else { return false }
         sheet = .confirm(payload)
+        return true
     }
 
     func pair(_ payload: PairingPayload) {

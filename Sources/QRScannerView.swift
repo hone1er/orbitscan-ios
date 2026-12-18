@@ -5,9 +5,11 @@ import UIKit
 
 /// Native AVFoundation QR code scanner sheet for pairing with OrbitScan Studio's QR modal or Bench QR sticker.
 struct QRScannerSheetView: View {
-    let onCodeScanned: (String) -> Void
+    /// Returns whether it was one of Studio's codes.
+    let onCodeScanned: (String) -> Bool
     @Environment(\.dismiss) private var dismiss
     @State private var scannerError: String?
+    @State private var showWrongCode = false
 
     var body: some View {
         NavigationStack {
@@ -30,6 +32,7 @@ struct QRScannerSheetView: View {
                 } else {
                     QRScannerCameraRepresentable(
                         onCodeScanned: onCodeScanned,
+                        onWrongCode: { isShown in withAnimation { showWrongCode = isShown } },
                         onError: { errMsg in
                             scannerError = errMsg
                         }
@@ -37,22 +40,34 @@ struct QRScannerSheetView: View {
                     .ignoresSafeArea()
 
                     // Targeting reticle overlay
-                    VStack(spacing: 18) {
-                        Spacer()
-                        RoundedRectangle(cornerRadius: 20)
-                            .stroke(Color.cyan, lineWidth: 3)
-                            .frame(width: 240, height: 240)
-                            .shadow(color: Color.cyan.opacity(0.45), radius: 12)
+                    GeometryReader { geo in
+                        let side = min(240, min(geo.size.width, geo.size.height) * 0.56)
+                        VStack(spacing: 18) {
+                            RoundedRectangle(cornerRadius: 20)
+                                .stroke(showWrongCode ? Color.orange : Color.cyan, lineWidth: 3)
+                                .frame(width: side, height: side)
+                                .shadow(color: (showWrongCode ? Color.orange : Color.cyan).opacity(0.45), radius: 12)
 
-                        Text("Point at OrbitScan Studio's QR Code")
-                            .font(.subheadline.weight(.semibold))
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(.ultraThinMaterial)
-                            .clipShape(Capsule())
-                        Spacer()
+                            if showWrongCode {
+                                Label("That is not an OrbitScan Studio code", systemImage: "exclamationmark.triangle.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundColor(.black)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                                    .background(Color.orange)
+                                    .clipShape(Capsule())
+                            } else {
+                                Text("Point at OrbitScan Studio's QR Code")
+                                    .font(.subheadline.weight(.semibold))
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                                    .background(.ultraThinMaterial)
+                                    .clipShape(Capsule())
+                            }
+                        }
+                        .frame(width: geo.size.width, height: geo.size.height)
                     }
-                    .padding()
+                    .allowsHitTesting(false)
                 }
             }
             .navigationTitle("Scan Studio QR")
@@ -67,12 +82,14 @@ struct QRScannerSheetView: View {
 }
 
 private struct QRScannerCameraRepresentable: UIViewControllerRepresentable {
-    let onCodeScanned: (String) -> Void
+    let onCodeScanned: (String) -> Bool
+    let onWrongCode: (Bool) -> Void
     let onError: (String) -> Void
 
     func makeUIViewController(context: Context) -> QRScannerViewController {
         let vc = QRScannerViewController()
         vc.onCodeScanned = onCodeScanned
+        vc.onWrongCode = onWrongCode
         vc.onError = onError
         return vc
     }
@@ -81,13 +98,19 @@ private struct QRScannerCameraRepresentable: UIViewControllerRepresentable {
 }
 
 private final class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
-    var onCodeScanned: ((String) -> Void)?
+    var onCodeScanned: ((String) -> Bool)?
+    /// True when another code was read, false once the next one may be read.
+    var onWrongCode: ((Bool) -> Void)?
     var onError: ((String) -> Void)?
 
     private let session = AVCaptureSession()
     private let sessionQueue = DispatchQueue(label: "org.orbitscan.ios.qrscanner", qos: .userInitiated)
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var didScan = false
+    // Main queue only.
+    private var device: AVCaptureDevice?
+    private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+    private var rotationWatcher: NSKeyValueObservation?
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -107,6 +130,25 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         previewLayer?.frame = view.bounds
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        followRotation()
+    }
+
+    /// Keeps the picture upright. Works only with the camera known and the layer on screen, whichever comes last.
+    private func followRotation() {
+        guard let device, let previewLayer, view.window != nil else { return }
+        let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: previewLayer)
+        rotationCoordinator = coordinator
+        rotationWatcher = coordinator.observe(
+            \.videoRotationAngleForHorizonLevelPreview, options: [.initial, .new]
+        ) { [weak self] coordinator, _ in
+            let angle = coordinator.videoRotationAngleForHorizonLevelPreview
+            guard let connection = self?.previewLayer?.connection, connection.isVideoRotationAngleSupported(angle) else { return }
+            connection.videoRotationAngle = angle
+        }
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -148,6 +190,10 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
         }
         session.commitConfiguration()
         session.startRunning()
+        DispatchQueue.main.async {
+            self.device = device
+            self.followRotation()
+        }
     }
 
     func metadataOutput(
@@ -163,10 +209,18 @@ private final class QRScannerViewController: UIViewController, AVCaptureMetadata
         }
         didScan = true
         let feedback = UINotificationFeedbackGenerator()
+        guard onCodeScanned?(value) == true else {
+            feedback.notificationOccurred(.warning)
+            onWrongCode?(true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                self?.didScan = false
+                self?.onWrongCode?(false)
+            }
+            return
+        }
         feedback.notificationOccurred(.success)
         sessionQueue.async { [weak self] in
             self?.session.stopRunning()
         }
-        onCodeScanned?(value)
     }
 }

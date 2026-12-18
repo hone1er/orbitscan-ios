@@ -58,6 +58,7 @@ private struct ZoomView: UIViewRepresentable {
 
 private final class PictureScrollView: UIScrollView, UIScrollViewDelegate {
     let picture = UIImageView()
+    private var lastBoundsSize = CGSize.zero
 
     init() {
         super.init(frame: .zero)
@@ -77,7 +78,11 @@ private final class PictureScrollView: UIScrollView, UIScrollViewDelegate {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        guard zoomScale == 1, picture.frame.size != bounds.size else { return }
+        // Also when zoomed in: after turning the phone, the old size would leave the picture off to one side.
+        guard lastBoundsSize != bounds.size else { return }
+        lastBoundsSize = bounds.size
+        zoomScale = 1
+        contentOffset = .zero
         picture.frame = CGRect(origin: .zero, size: bounds.size)
         contentSize = bounds.size
     }

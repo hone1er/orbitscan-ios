@@ -6,7 +6,7 @@ struct LevelIndicatorOverlay: View {
     let motion: MotionTelemetry
 
     private var clampedRoll: Double {
-        max(-45, min(45, motion.rollDeg))
+        max(-45, min(45, motion.horizonRollDeg))
     }
 
     var body: some View {
@@ -17,12 +17,12 @@ struct LevelIndicatorOverlay: View {
                     .frame(width: 58, height: 6)
 
                 Rectangle()
-                    .fill(motion.isRollLevel ? Color.green : Color.cyan)
+                    .fill(motion.isHorizonLevel ? Color.green : Color.cyan)
                     .frame(width: 36, height: 3)
                     .rotationEffect(.degrees(-clampedRoll))
 
                 Circle()
-                    .stroke(motion.isRollLevel ? Color.green : Color.white.opacity(0.6), lineWidth: 1.5)
+                    .stroke(motion.isHorizonLevel ? Color.green : Color.white.opacity(0.6), lineWidth: 1.5)
                     .frame(width: 8, height: 8)
             }
 
@@ -30,9 +30,9 @@ struct LevelIndicatorOverlay: View {
                 Text("TILT \(motion.tiltElevationDeg)°")
                     .font(.caption2.bold().monospacedDigit())
                     .foregroundColor(.white)
-                Text(String(format: "ROLL %+.1f°", motion.rollDeg))
+                Text(String(format: "ROLL %+.1f°", motion.horizonRollDeg))
                     .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundColor(motion.isRollLevel ? .green : .secondary)
+                    .foregroundColor(motion.isHorizonLevel ? .green : .secondary)
             }
         }
         .padding(.horizontal, 10)
@@ -54,6 +54,7 @@ struct StatusBadgePill: View {
                 .font(.caption2.bold())
             Text(label)
                 .font(.caption2.bold().monospacedDigit())
+                .lineLimit(1)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
@@ -64,6 +65,62 @@ struct StatusBadgePill: View {
         )
         .foregroundColor(tint)
         .clipShape(Capsule())
+    }
+}
+
+/// Zoom buttons over the live picture. Each one is easy to hit: the touch area is taller than the circle.
+struct ZoomStrip: View {
+    let stops: [ZoomStop]
+    let lens: CameraLens
+    let zoom: Double
+    let onSelect: (ZoomStop) -> Void
+
+    private func isActive(_ stop: ZoomStop) -> Bool {
+        stop.lens == lens && CameraZoom.isSame(stop.zoom, zoom)
+    }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(stops) { stop in
+                let active = isActive(stop)
+                Button {
+                    UISelectionFeedbackGenerator().selectionChanged()
+                    onSelect(stop)
+                } label: {
+                    Text(stop.label)
+                        .font(.system(size: 12, weight: active ? .bold : .medium).monospacedDigit())
+                        .foregroundColor(active ? .cyan : .white)
+                        .frame(width: 34, height: 34)
+                        .background(Circle().fill(active ? Color.cyan.opacity(0.22) : Color.black.opacity(0.25)))
+                        .overlay(Circle().stroke(active ? Color.cyan.opacity(0.75) : .clear, lineWidth: 1))
+                        .frame(height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Zoom \(stop.label)")
+                .accessibilityAddTraits(active ? .isSelected : [])
+            }
+        }
+        .padding(.horizontal, 6)
+        .background(Capsule().fill(.ultraThinMaterial).frame(height: 42))
+    }
+}
+
+/// Shows where the camera focuses after a tap.
+struct FocusRing: View {
+    @State private var isShown = false
+
+    var body: some View {
+        Circle()
+            .stroke(Color.cyan, lineWidth: 2)
+            .frame(width: 56, height: 56)
+            .scaleEffect(isShown ? 1 : 1.35)
+            .opacity(isShown ? 0 : 1)
+            .onAppear {
+                withAnimation(.easeOut(duration: 0.9)) { isShown = true }
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
     }
 }
 
@@ -276,6 +333,6 @@ struct QRPairingConfirmSheetView: View {
             .navigationTitle("Confirm QR Pairing")
             .navigationBarTitleDisplayMode(.inline)
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
     }
 }

@@ -58,16 +58,25 @@ private struct PhotoSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var confirmDelete = false
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     var body: some View {
         NavigationStack {
-            VStack(alignment: .leading, spacing: 12) {
+            // On its side, the phone has room next to the picture but not under it.
+            let isFlat = verticalSizeClass == .compact
+            let layout = isFlat
+                ? AnyLayout(HStackLayout(alignment: .top, spacing: 12))
+                : AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
+            layout {
                 ZoomablePicture(store: store, path: photo.imagePath ?? photo.thumbnailPath ?? "")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                if photo.isRejected {
-                    Label("Not used for the model", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                if photo.isRejected || !photo.warnings.isEmpty {
+                    if isFlat {
+                        ScrollView { remarks }.frame(width: 200)
+                    } else {
+                        remarks
+                    }
                 }
-                ForEach(photo.warnings, id: \.self) { Text($0).font(.subheadline).foregroundStyle(.secondary) }
             }
             .padding()
             .navigationTitle("Photo")
@@ -90,6 +99,16 @@ private struct PhotoSheet: View {
                 Text("It is deleted from your Mac too.")
             }
         }
+    }
+
+    private var remarks: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if photo.isRejected {
+                Label("Not used for the model", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            }
+            ForEach(photo.warnings, id: \.self) { Text($0).font(.subheadline).foregroundStyle(.secondary) }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

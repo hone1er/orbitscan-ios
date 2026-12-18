@@ -9,6 +9,7 @@ struct ConnectionSheetView: View {
     @ObservedObject var link: StudioLink
 
     @Environment(\.dismiss) private var dismiss
+    @State private var isSyncingClock = false
 
     var body: some View {
         NavigationStack {
@@ -23,10 +24,13 @@ struct ConnectionSheetView: View {
 
                     if sync.cameraIsOpen { Section {
                         Button {
-                            sync.runClockSyncBurst()
+                            syncClock()
                         } label: {
-                            Label("Re-Sync Shutter Clock", systemImage: "clock.arrow.2.circlepath")
+                            Label(
+                                isSyncingClock ? "Syncing…" : "Re-Sync Shutter Clock", systemImage: "clock.arrow.2.circlepath"
+                            )
                         }
+                        .disabled(isSyncingClock)
                         Button {
                             sync.triggerCapture(leadMs: 90)
                             dismiss()
@@ -129,7 +133,7 @@ struct ConnectionSheetView: View {
                 } header: {
                     Text("Manual Connection")
                 } footer: {
-                    Text("The first connection asks you to confirm the Mac's certificate. If Studio is protected by an API token, the app asks for it next.")
+                    Text("The first connection asks you to confirm the Mac's certificate. If Studio is protected by an API token, the app asks for it next.\n\nTip: Plugging in USB-C to your Mac also connects automatically if Wi-Fi is slow or isolated.")
                 }
 
                 // 4. Persisted TOFU LAN TLS Certificates
@@ -195,5 +199,13 @@ struct ConnectionSheetView: View {
                 discovery.stopBrowsing()
             }
         }
+    }
+
+    private func syncClock() {
+        isSyncingClock = true
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        sync.runClockSyncBurst()
+        // The burst takes a little over half a second.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { isSyncingClock = false }
     }
 }

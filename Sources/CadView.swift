@@ -43,7 +43,7 @@ struct CadView: View {
                 CadKeySheet(store: store, setup: setup, plan: setup.plan(choice), onSaved: followStudio)
             }
         }
-        .sheet(item: $shared) { ActivitySheet(url: $0.url).presentationDetents([.medium, .large]) }
+        .sheet(item: $shared) { ActivitySheet(url: $0.url) }
         .sheet(item: $zoomed) { PictureSheet(store: store, picture: $0) }
         .confirmationDialog("Stop the rebuild?", isPresented: $confirmCancel, titleVisibility: .visible) {
             Button("Stop", role: .destructive) { Task { await store.cancelCad() } }

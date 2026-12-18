@@ -115,13 +115,24 @@ struct ProjectsView: View {
         "Photos go to \(lastName.isEmpty ? "the last open project" : "“\(lastName)”"), and are sent when Studio is back."
     }
 
+    /// Scrolls when the phone lies on its side, where the buttons would not fit.
     private var notConnected: some View {
+        GeometryReader { geo in
+            ScrollView {
+                notConnectedMessage.frame(maxWidth: .infinity, minHeight: geo.size.height)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+    }
+
+    private var notConnectedMessage: some View {
         ContentUnavailableView {
             Label(sync.wantsConnection ? "Looking for Studio…" : "Connect to your Mac", systemImage: "desktopcomputer")
         } description: {
             Text(sync.wantsConnection
                  ? sync.statusMessage
                  : "OrbitScan Studio on your Mac builds the 3D models. Connect once, then do everything from here.")
+            Text("Tip: Plugging in USB-C to your Mac also connects automatically if Wi-Fi is slow or isolated.")
             if canShootOffline { Text(offlineNote) }
         } actions: {
             if canShootOffline { offlineCamera.buttonStyle(.bordered) }

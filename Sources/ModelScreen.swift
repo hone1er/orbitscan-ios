@@ -12,6 +12,10 @@ struct ModelScreen: View {
     @State private var isMeasuring = false
     @State private var points: [SCNVector3] = []
     @State private var showSize = false
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+
+    /// The phone lies on its side: height is scarce.
+    private var isFlat: Bool { verticalSizeClass == .compact }
 
     private var files: [ModelFile] { store.project?.files ?? [] }
     private var file: ModelFile? {
@@ -46,22 +50,24 @@ struct ModelScreen: View {
             }
         }
         .safeAreaInset(edge: .top) {
-            if files.count > 1 {
-                Picker("Version", selection: Binding(get: { file?.kind }, set: { kind = $0 })) {
-                    ForEach(files) { Text($0.title).tag(Optional($0.kind)) }
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal)
-                .padding(.vertical, 8)
-                .background(.bar)
+            if files.count > 1, !isFlat {
+                versionPicker
+                    .padding(.horizontal)
+                    .padding(.vertical, 8)
+                    .background(.bar)
             }
         }
         .safeAreaInset(edge: .bottom) { footer }
         .navigationTitle(file?.title ?? "3D Model")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            Toggle(isOn: $isMeasuring) { Label("Measure", systemImage: "ruler") }
-                .disabled(mesh == nil)
+            if files.count > 1, isFlat {
+                ToolbarItem(placement: .principal) { versionPicker.frame(width: 320) }
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Toggle(isOn: $isMeasuring) { Label("Measure", systemImage: "ruler") }
+                    .disabled(mesh == nil)
+            }
         }
         .onChange(of: isMeasuring) { points = [] }
         .task(id: loadKey) { await load() }
@@ -70,17 +76,31 @@ struct ModelScreen: View {
         }
     }
 
+    private var versionPicker: some View {
+        Picker("Version", selection: Binding(get: { file?.kind }, set: { kind = $0 })) {
+            ForEach(files) { Text($0.title).tag(Optional($0.kind)) }
+        }
+        .pickerStyle(.segmented)
+    }
+
     private var footer: some View {
-        VStack(spacing: 8) {
+        let layout = isFlat ? AnyLayout(HStackLayout(spacing: 16)) : AnyLayout(VStackLayout(spacing: 8))
+        return layout {
             if isMeasuring {
                 if let distance {
                     if hasRealSize {
                         Text(String(format: "%.1f mm", distance)).font(.title2.bold().monospacedDigit())
                     }
-                    Button(hasRealSize ? "Correct This Distance" : "Enter the Real Distance") { showSize = true }
-                        .buttonStyle(.borderedProminent)
+                    HStack(spacing: 10) {
+                        Button(hasRealSize ? "Correct This Distance" : "Enter the Real Distance") { showSize = true }
+                            .buttonStyle(.borderedProminent)
+                        clearButton
+                    }
                 } else {
-                    Text(points.isEmpty ? "Tap the first point" : "Tap the second point")
+                    HStack(spacing: 10) {
+                        Text(points.isEmpty ? "Tap the first point" : "Tap the second point")
+                        if !points.isEmpty { clearButton }
+                    }
                 }
             } else if let size = hasRealSize ? meshSize : nil {
                 Text(size).monospacedDigit()
@@ -89,8 +109,14 @@ struct ModelScreen: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 12)
+        .padding(.vertical, isFlat ? 6 : 12)
         .background(.bar)
+    }
+
+    private var clearButton: some View {
+        Button("Clear") { points = [] }
+            .buttonStyle(.bordered)
+            .accessibilityLabel("Clear the measuring points")
     }
 
     private var hasRealSize: Bool { store.project?.model?.hasRealSize ?? false }

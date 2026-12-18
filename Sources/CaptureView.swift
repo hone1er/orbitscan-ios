@@ -4,20 +4,33 @@ import SwiftUI
 import UIKit
 
 struct CameraPreviewView: UIViewRepresentable {
-    let session: AVCaptureSession
+    let camera: PrecisionCameraController
 
     func makeUIView(context: Context) -> PreviewUIView {
         let view = PreviewUIView()
-        view.previewLayer.session = session
+        view.camera = camera
+        view.previewLayer.session = camera.session
         view.previewLayer.videoGravity = .resizeAspectFill
         return view
     }
 
     func updateUIView(_ uiView: PreviewUIView, context: Context) {}
 
+    static func dismantleUIView(_ uiView: PreviewUIView, coordinator: ()) {
+        uiView.camera?.detachPreviewLayer(uiView.previewLayer)
+    }
+
     final class PreviewUIView: UIView {
+        weak var camera: PrecisionCameraController?
+
         override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
         var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+
+        /// iOS knows which way to turn the picture only once the layer is in a window.
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil { camera?.attachPreviewLayer(previewLayer) }
+        }
     }
 }
 
@@ -35,6 +48,18 @@ struct CaptureView: View {
     @State private var shutterFlash = false
     @State private var showUploads = false
     @State private var photoNote: StudioStore.PhotoNote?
+    @State private var notice: CameraNotice?
+    @State private var lastLens: CameraLens?
+    /// The lens's zoom when the fingers touched down.
+    @State private var pinchStart: Double?
+    @State private var showZoomReadout = false
+    @State private var zoomReadoutTimer: Task<Void, Never>?
+    @State private var focusTap: FocusTap?
+
+    private struct FocusTap: Equatable {
+        let id = UUID()
+        let point: CGPoint
+    }
 
     private var allLocked: Bool {
         camera.exposureLocked && camera.focusLocked && camera.whiteBalanceLocked
@@ -42,7 +67,7 @@ struct CaptureView: View {
 
     /// Photos can be taken while Studio is away: they are saved here and sent later.
     private var canCapture: Bool {
-        !sync.sessionId.isEmpty && !camera.isCapturingBracket && !camera.isShutterBusy
+        !sync.sessionId.isEmpty && !camera.isCapturingBracket && !camera.isShutterBusy && !camera.isSwitchingLens
     }
 
     /// The shutter's look. Unlike `canCapture` it ignores the short exposure, so fast taps do not make it blink.
@@ -59,168 +84,44 @@ struct CaptureView: View {
         camera.inFlightCaptureCount + uploads.items.count
     }
 
+    /// The open project, once Studio has sent it.
+    private var project: ProjectDetail? {
+        store.project.flatMap { $0.id == sync.sessionId ? $0 : nil }
+    }
+
+    /// Changes when the camera shows another project, or Studio says what is in this one.
+    private var framingKey: [String?] { [sync.sessionId, project?.matPreset] }
+
     var body: some View {
-        VStack(spacing: 10) {
-            topHeaderBar
-
-            // Live 48MP Viewfinder + Photogrammetry HUD
-            ZStack {
-                CameraPreviewView(session: camera.session)
-                    .clipShape(RoundedRectangle(cornerRadius: 18))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 18)
-                            .stroke(sync.isConnected ? Color.cyan : Color.white.opacity(0.2), lineWidth: 2)
-                    )
-
-                if shutterFlash {
-                    RoundedRectangle(cornerRadius: 18)
-                        .fill(Color.white.opacity(0.45))
-                        .transition(.opacity)
+        GeometryReader { geo in
+            let isLandscape = geo.size.width > geo.size.height
+            let layout = isLandscape ? AnyLayout(HStackLayout(spacing: 10)) : AnyLayout(VStackLayout(spacing: 8))
+            // One layout for both directions, so the live picture is not rebuilt when the phone turns.
+            layout {
+                if !isLandscape { topHeaderBar }
+                viewfinder(isLandscape: isLandscape)
+                if isLandscape {
+                    landscapeRail
+                } else {
+                    guidance
+                    statusRow
+                    bottomCaptureDock
                 }
-
-                VStack {
-                    // Top HUD Badges
-                    HStack(alignment: .top) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(spacing: 6) {
-                                StatusBadgePill(
-                                    icon: "camera.aperture",
-                                    label: camera.useAppleProRAW && camera.proRAWSupported
-                                        ? "\(camera.lastResolution) ProRAW"
-                                        : "\(camera.lastResolution) HEIF",
-                                    tint: .cyan
-                                )
-
-                                if camera.lidarAvailable {
-                                    let depthLabel = camera.liveCenterDepthMeters.map {
-                                        String(format: "LiDAR %.2fm", $0)
-                                    } ?? (camera.depthCaptureEnabled ? "LiDAR ON" : "LiDAR OFF")
-                                    StatusBadgePill(
-                                        icon: "cube.transparent",
-                                        label: depthLabel,
-                                        tint: camera.depthCaptureEnabled ? .green : .gray
-                                    )
-                                }
-                            }
-
-                            if camera.exposureLocked || camera.focusLocked || camera.whiteBalanceLocked {
-                                StatusBadgePill(
-                                    icon: "lock.fill",
-                                    label: lockSummaryLabel,
-                                    tint: .orange
-                                )
-                            }
-                        }
-
-                        Spacer()
-
-                        // Capture counter pill
-                        VStack(alignment: .trailing, spacing: 2) {
-                            Text("\(sync.sessionFrameCount)")
-                                .font(.title3.bold().monospacedDigit())
-                                .foregroundColor(.white)
-                            Text("ON MAC")
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundColor(.cyan)
-                            if unsentCount > 0 {
-                                Text("\(unsentCount) \(uploads.items.isEmpty ? "saving" : "waiting")")
-                                    .font(.caption2.bold().monospacedDigit())
-                                    .foregroundColor(uploads.blockedItems.isEmpty ? .orange : .red)
-                            }
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(.ultraThinMaterial)
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
-                        .contentShape(Rectangle())
-                        .onTapGesture { showUploads = true }
-                        .accessibilityElement(children: .combine)
-                        .accessibilityAddTraits(.isButton)
-                        .accessibilityHint("Shows photos waiting to be sent")
-                    }
-
-                    Spacer()
-
-                    // Bottom HUD: Bubble Level + Quick Lock / Torch
-                    HStack(alignment: .bottom) {
-                        LevelIndicatorOverlay(motion: camera.motion)
-
-                        Spacer()
-
-                        HStack(spacing: 8) {
-                            if sync.isConnected && sync.studioSupportsLiveView {
-                                Button {
-                                    sync.setLiveView(enabled: !sync.liveViewEnabled)
-                                } label: {
-                                    Image(systemName: sync.liveViewEnabled ? "video.fill" : "video.slash.fill")
-                                        .font(.subheadline.bold())
-                                        .foregroundColor(sync.liveViewEnabled ? .red : .white)
-                                        .padding(9)
-                                        .background(.ultraThinMaterial)
-                                        .clipShape(Circle())
-                                }
-                                .accessibilityLabel(sync.liveViewEnabled ? "Stop live view on Mac" : "Start live view on Mac")
-                            }
-                            if camera.torchAvailable {
-                                Button {
-                                    camera.setTorch(enabled: !camera.torchEnabled)
-                                } label: {
-                                    Image(systemName: camera.torchEnabled ? "flashlight.on.fill" : "flashlight.off.fill")
-                                        .font(.subheadline.bold())
-                                        .foregroundColor(camera.torchEnabled ? .yellow : .white)
-                                        .padding(9)
-                                        .background(.ultraThinMaterial)
-                                        .clipShape(Circle())
-                                }
-                            }
-
-                            Button {
-                                camera.toggleHardwareLock()
-                            } label: {
-                                Label(allLocked ? "Locked" : "Lock AE/AF", systemImage: allLocked ? "lock.fill" : "lock.open")
-                                    .font(.caption.bold())
-                                    .foregroundColor(allLocked ? .black : .white)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 8)
-                                    .background(allLocked ? Color.orange : Color.black.opacity(0.55))
-                                    .clipShape(Capsule())
-                            }
-                        }
-                    }
-                }
-                .padding(12)
             }
-            .frame(maxHeight: .infinity)
-
-            guidance
-
-            // Status & Telemetry Strip
-            HStack {
-                Text(sync.statusMessage)
-                    .font(.caption.monospacedDigit())
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-                Spacer()
-                Text(exposureSummaryText)
-                    .font(.caption2.monospacedDigit())
-                    .foregroundColor(.cyan.opacity(0.9))
-            }
-            .padding(.horizontal, 4)
-
-            // Primary Shutter & AutoRig Sync Dock
-            bottomCaptureDock
+            .padding(.horizontal, isLandscape ? 4 : 12)
+            .padding(.vertical, 8)
+            .frame(width: geo.size.width, height: geo.size.height)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
         .background(Color.black.ignoresSafeArea())
         .sheet(isPresented: $showManualControls) {
             ManualCameraControlsSheet(
                 camera: camera,
-                focusStackEnabled: $focusStackEnabled
+                focusStackEnabled: $focusStackEnabled,
+                isXL: project?.matPreset == "xl_450"
             )
         }
         .sheet(isPresented: $showUploads) {
-            PendingUploadsSheet(sync: sync, uploads: uploads)
+            PendingUploadsSheet(sync: sync, uploads: uploads, inFlightCount: camera.inFlightCaptureCount)
         }
         .onChange(of: sync.liveViewEnabled, initial: true) { _, enabled in camera.setLiveView(enabled: enabled) }
         .onChange(of: uploads.isSending) { _, sending in camera.setLiveViewSlowed(sending) }
@@ -230,6 +131,19 @@ struct CaptureView: View {
             if sheet == StudioLink.Sheet.scanner.id { camera.pauseSession() } else { camera.resumeSession() }
         }
         .onChange(of: store.lastPhotoNote) { _, note in showPhotoNote(note) }
+        .onChange(of: framingKey, initial: true) {
+            camera.showProject(
+                id: sync.sessionId, matPreset: project?.matPreset, hasPhotos: project?.photos.isEmpty == false
+            )
+        }
+        .onChange(of: camera.isSwitchingLens, initial: true) { _, switching in
+            guard !switching else { return }
+            if let lastLens, lastLens != camera.activeLens, sync.sessionFrameCount > 0 {
+                showNotice(CameraNotice(text: "Switched lens — keep one zoom per scan for best accuracy."))
+            }
+            lastLens = camera.activeLens
+        }
+        .onChange(of: camera.notice) { _, notice in if let notice { showNotice(notice) } }
         .onAppear {
             sync.onScheduledShutter = { shotId, skewMs, target in
                 triggerShutterCapture(shotId: shotId, skewMs: skewMs, target: target)
@@ -244,44 +158,272 @@ struct CaptureView: View {
 
     // MARK: - Subviews
 
+    private func viewfinder(isLandscape: Bool) -> some View {
+        ZStack {
+            CameraPreviewView(camera: camera)
+                .accessibilityLabel("Live picture")
+            gestureLayer
+            if let focusTap {
+                FocusRing().position(focusTap.point).id(focusTap.id)
+            }
+            if shutterFlash {
+                Color.white.opacity(0.45)
+                    .transition(.opacity)
+                    .allowsHitTesting(false)
+            }
+            Group {
+                if isLandscape { landscapeHUD } else { portraitHUD }
+            }
+            .padding(isLandscape ? 10 : 12)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 18))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18)
+                .stroke(sync.isConnected ? Color.cyan : Color.white.opacity(0.2), lineWidth: 2)
+                .allowsHitTesting(false)
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// Under the buttons, so they always win. Covers exactly the preview, so a touch needs no conversion.
+    private var gestureLayer: some View {
+        Color.clear
+            .contentShape(Rectangle())
+            .gesture(
+                SpatialTapGesture().onEnded { tap in
+                    if camera.focusAndExpose(atLayerPoint: tap.location) { focusTap = FocusTap(point: tap.location) }
+                }
+            )
+            .simultaneousGesture(
+                MagnifyGesture()
+                    .onChanged { pinch in
+                        guard !camera.isCapturingBracket else { return }
+                        let start = pinchStart ?? camera.currentLensZoom
+                        pinchStart = start
+                        camera.setLensZoom(start * pinch.magnification)
+                        zoomReadoutTimer?.cancel()
+                        showZoomReadout = true
+                    }
+                    .onEnded { _ in
+                        if pinchStart != nil { camera.rememberZoomByHand() }
+                        pinchStart = nil
+                        zoomReadoutTimer = Task {
+                            try? await Task.sleep(for: .seconds(1.2))
+                            if !Task.isCancelled { withAnimation(.easeOut(duration: 0.3)) { showZoomReadout = false } }
+                        }
+                    }
+            )
+            .accessibilityHidden(true)
+    }
+
+    private var portraitHUD: some View {
+        VStack(spacing: 8) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 6) {
+                    captureBadges(isCompact: false)
+                    coveragePill
+                }
+                Spacer()
+                counterPill
+            }
+            Spacer(minLength: 0)
+            noticeCapsule
+            zoomControls
+            HStack(alignment: .bottom) {
+                LevelIndicatorOverlay(motion: camera.motion)
+                Spacer(minLength: 4)
+                quickButtons(isCompact: false)
+            }
+        }
+    }
+
+    private var landscapeHUD: some View {
+        VStack(spacing: 6) {
+            HStack(alignment: .top, spacing: 8) {
+                backButton
+                studioButton
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) { captureBadges(isCompact: true) }
+                    coveragePill
+                }
+                .padding(.top, 5)
+                // A long project name is cut off before these are.
+                .layoutPriority(1)
+                Spacer(minLength: 4)
+                counterPill.layoutPriority(1)
+            }
+            Spacer(minLength: 0)
+            if notice != nil { noticeCapsule } else { guidanceCapsule }
+            // The zoom buttons stay in the middle as long as both sides leave room for them.
+            HStack(alignment: .bottom, spacing: 6) {
+                LevelIndicatorOverlay(motion: camera.motion)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                zoomControls.layoutPriority(1)
+                VStack(alignment: .trailing, spacing: 6) {
+                    Text(exposureSummaryText)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundColor(.cyan)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.45))
+                        .clipShape(Capsule())
+                    quickButtons(isCompact: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+        }
+    }
+
+    /// Photo size, depth, and what is locked.
+    @ViewBuilder
+    private func captureBadges(isCompact: Bool) -> some View {
+        let depthIsOn = camera.lidarAvailable && camera.depthCaptureEnabled
+        let distance = camera.liveCenterDepthMeters.map { String(format: " %.2fm", $0) } ?? ""
+        let size = CameraLabel.megapixels(camera.lastResolution)
+        let sensor = camera.activeLens == .front ? "Depth" : "LiDAR"
+        if isCompact {
+            StatusBadgePill(icon: "camera.aperture", label: size, tint: .cyan)
+            if depthIsOn {
+                StatusBadgePill(icon: "cube.transparent", label: sensor + distance, tint: .green)
+            }
+        } else {
+            let format = camera.useAppleProRAW && camera.proRAWSupported ? "ProRAW" : "HEIF"
+            StatusBadgePill(
+                icon: "camera.aperture",
+                label: depthIsOn ? "\(size) · \(sensor)\(distance)" : "\(size) \(format)",
+                tint: depthIsOn ? .green : .cyan
+            )
+        }
+        if let problem = depthProblem {
+            StatusBadgePill(icon: "cube.transparent", label: problem, tint: .gray)
+        }
+        if camera.exposureLocked || camera.focusLocked || camera.whiteBalanceLocked {
+            StatusBadgePill(icon: "lock.fill", label: isCompact ? "LOCKED" : lockSummaryLabel, tint: .orange)
+        }
+    }
+
+    /// Why there is no depth although this iPhone can measure it.
+    private var depthProblem: String? {
+        guard camera.depthHardwarePresent, !camera.isSwitchingLens else { return nil }
+        if !camera.depthSupportedOnCurrentLens { return "LiDAR · 1×–2× only" }
+        if camera.depthCaptureEnabled && !camera.lidarAvailable { return "LiDAR · not at \(CameraZoom.label(camera.zoomFactor))" }
+        return nil
+    }
+
+    /// How much of the part is photographed, per camera height. Studio can tell only with the calibration mat.
+    @ViewBuilder
+    private var coveragePill: some View {
+        if let project, project.usesMat {
+            let cover = project.coverage
+            Text(String(format: "L %.0f%% · M %.0f%% · H %.0f%%", cover.low, cover.middle, cover.high))
+                .font(.caption2.bold().monospacedDigit())
+                .foregroundColor(.white)
+                .lineLimit(1)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color.black.opacity(0.45))
+                .clipShape(Capsule())
+                .accessibilityLabel(String(
+                    format: "Photographed all around: low %.0f, middle %.0f, high %.0f percent", cover.low, cover.middle, cover.high
+                ))
+        }
+    }
+
+    private var counterPill: some View {
+        VStack(alignment: .trailing, spacing: 2) {
+            Text("\(sync.sessionFrameCount)")
+                .font(.title3.bold().monospacedDigit())
+                .foregroundColor(.white)
+            Text("ON MAC")
+                .font(.system(size: 9, weight: .bold))
+                .foregroundColor(.cyan)
+            if unsentCount > 0 {
+                Text("\(unsentCount) \(uploads.items.isEmpty ? "saving" : "waiting")")
+                    .font(.caption2.bold().monospacedDigit())
+                    .foregroundColor(uploads.blockedItems.isEmpty ? .orange : .red)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(.ultraThinMaterial)
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .contentShape(Rectangle())
+        .onTapGesture { showUploads = true }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityHint("Shows photos waiting to be sent")
+    }
+
+    private var zoomControls: some View {
+        VStack(spacing: 4) {
+            if showZoomReadout {
+                Text(CameraZoom.label(camera.zoomFactor))
+                    .font(.headline.monospacedDigit())
+                    .foregroundColor(.cyan)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(Color.black.opacity(0.6))
+                    .clipShape(Capsule())
+                    .transition(.opacity)
+                    .accessibilityHidden(true)
+            }
+            if camera.zoomStops.count > 1 {
+                ZoomStrip(stops: camera.zoomStops, lens: camera.activeLens, zoom: camera.zoomFactor, onSelect: camera.select)
+                    .disabled(camera.isCapturingBracket || camera.isSwitchingLens)
+            }
+        }
+        .fixedSize()
+    }
+
+    private func quickButtons(isCompact: Bool) -> some View {
+        HStack(spacing: 8) {
+            if sync.isConnected && sync.studioSupportsLiveView {
+                roundButton(
+                    sync.liveViewEnabled ? "video.fill" : "video.slash.fill", tint: sync.liveViewEnabled ? .red : .white
+                ) { sync.setLiveView(enabled: !sync.liveViewEnabled) }
+                    .accessibilityLabel(sync.liveViewEnabled ? "Stop live view on Mac" : "Start live view on Mac")
+            }
+            if camera.torchAvailable {
+                roundButton(
+                    camera.torchEnabled ? "flashlight.on.fill" : "flashlight.off.fill", tint: camera.torchEnabled ? .yellow : .white
+                ) { camera.setTorch(enabled: !camera.torchEnabled) }
+                    .accessibilityLabel(camera.torchEnabled ? "Turn off camera light" : "Turn on camera light")
+            }
+            Button {
+                camera.toggleHardwareLock()
+            } label: {
+                Label(allLocked ? "Locked" : (isCompact ? "Lock" : "Lock AE/AF"), systemImage: allLocked ? "lock.fill" : "lock.open")
+                    .font(.caption.bold())
+                    .lineLimit(1)
+                    .fixedSize()
+                    .foregroundColor(allLocked ? .black : .white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(allLocked ? Color.orange : Color.black.opacity(0.55))
+                    .clipShape(Capsule())
+            }
+            .accessibilityLabel(allLocked ? "Unlock focus, exposure and white balance" : "Lock focus, exposure and white balance")
+        }
+    }
+
+    private func roundButton(_ icon: String, tint: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.subheadline.bold())
+                .foregroundColor(tint)
+                .frame(width: 36, height: 36)
+                .background(.ultraThinMaterial)
+                .clipShape(Circle())
+        }
+    }
+
     private var topHeaderBar: some View {
         HStack(spacing: 10) {
-            Button(action: onDone) {
-                Image(systemName: "chevron.left")
-                    .font(.body.bold())
-                    .foregroundColor(.white)
-                    .padding(8)
-                    .background(Color.white.opacity(0.1))
-                    .clipShape(Circle())
-            }
-            .disabled(camera.isCapturingBracket)
-            .accessibilityLabel("Done taking photos")
-
-            Button {
-                link.sheet = .connection
-            } label: {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(sync.isConnected ? Color.green : Color.orange)
-                        .frame(width: 8, height: 8)
-                    Text(sync.isConnected
-                         ? (sync.studioScanName ?? "Studio")
-                         : (sync.wantsConnection ? "Reconnecting…" : "Connect Studio"))
-                        .font(.caption.bold())
-                        .lineLimit(1)
-                        .foregroundColor(.white)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(.secondary)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(Color.white.opacity(0.1))
-                .clipShape(Capsule())
-            }
-
+            backButton
+            studioButton
             Spacer()
-
             Button {
                 showManualControls = true
             } label: {
@@ -292,18 +434,65 @@ struct CaptureView: View {
                     .background(Color.white.opacity(0.1))
                     .clipShape(Circle())
             }
-            .accessibilityLabel("Manual Camera Controls")
+            .accessibilityLabel("Camera Settings")
+        }
+    }
+
+    private var backButton: some View {
+        Button(action: onDone) {
+            Image(systemName: "chevron.left")
+                .font(.body.bold())
+                .foregroundColor(.white)
+                .frame(width: 36, height: 36)
+                .background(.ultraThinMaterial)
+                .clipShape(Circle())
+        }
+        .disabled(camera.isCapturingBracket)
+        .accessibilityLabel("Done taking photos")
+    }
+
+    private var studioButton: some View {
+        Button {
+            link.sheet = .connection
+        } label: {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(sync.isConnected ? Color.green : Color.orange)
+                    .frame(width: 8, height: 8)
+                Text(sync.isConnected
+                     ? (sync.studioScanName ?? "Studio")
+                     : (sync.wantsConnection ? "Reconnecting…" : "Connect Studio"))
+                    .font(.caption.bold())
+                    .lineLimit(1)
+                    .foregroundColor(.white)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(.secondary)
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 36)
+            .background(.ultraThinMaterial)
+            .clipShape(Capsule())
         }
     }
 
     /// What to photograph next, replaced for a moment by a photo that has to be taken again.
+    private var guidanceText: (text: String, isProblem: Bool)? {
+        if let photoNote {
+            let reason = photoNote.reason?.trimmingCharacters(in: CharacterSet(charactersIn: ". ")) ?? ""
+            return ("\(reason.isEmpty ? "That photo is blurry" : reason). Take it again.", true)
+        }
+        return project.map { ($0.photoAdvice, false) }
+    }
+
     private var guidance: some View {
         Group {
-            if photoNote != nil {
-                Label("That photo is blurry. Take it again.", systemImage: "exclamationmark.triangle.fill")
-                    .foregroundColor(.orange)
-            } else if let project = store.project, project.id == sync.sessionId {
-                Text(project.photoAdvice).foregroundColor(.white)
+            if let guidanceText {
+                if guidanceText.isProblem {
+                    Label(guidanceText.text, systemImage: "exclamationmark.triangle.fill").foregroundColor(.orange)
+                } else {
+                    Text(guidanceText.text).foregroundColor(.white)
+                }
             }
         }
         .font(.subheadline)
@@ -312,70 +501,141 @@ struct CaptureView: View {
         .accessibilityIdentifier("guidance")
     }
 
+    /// Lying on its side there is no room for two rows: the advice comes first, then the status.
+    private var guidanceCapsule: some View {
+        capsule(guidanceText?.text ?? sync.statusMessage, color: guidanceText?.isProblem == true ? .orange : .white)
+            .accessibilityIdentifier("guidance")
+    }
+
+    @ViewBuilder
+    private var noticeCapsule: some View {
+        if let notice {
+            capsule(notice.text, color: .orange)
+                .transition(.opacity)
+        }
+    }
+
+    private func capsule(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.caption.weight(.semibold))
+            .foregroundColor(color)
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color.black.opacity(0.55))
+            .clipShape(Capsule())
+            .allowsHitTesting(false)
+    }
+
+    private var statusRow: some View {
+        HStack {
+            Text(sync.statusMessage)
+                .font(.caption.monospacedDigit())
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+            Spacer()
+            Text(exposureSummaryText)
+                .font(.caption2.monospacedDigit())
+                .foregroundColor(.cyan.opacity(0.9))
+                .lineLimit(1)
+                .layoutPriority(1)
+        }
+        .padding(.horizontal, 4)
+    }
+
     private var bottomCaptureDock: some View {
         HStack(spacing: 16) {
-            // Left: Focus Stack / AutoRig Sync Trigger
-            VStack(spacing: 6) {
-                Button {
-                    focusStackEnabled.toggle()
-                } label: {
-                    VStack(spacing: 2) {
-                        Image(systemName: "square.stack.3d.up.fill")
-                            .font(.subheadline)
-                        Text(focusStackEnabled ? "3× Stack" : "Single")
-                            .font(.caption2.bold())
-                    }
-                    .frame(width: 72, height: 48)
-                    .background(focusStackEnabled ? Color.cyan.opacity(0.25) : Color.white.opacity(0.08))
-                    .foregroundColor(focusStackEnabled ? .cyan : .white)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                }
-            }
-
+            stackButton
             Spacer()
-
-            // Center: Big Tactile Shutter Button
-            Button {
-                triggerShutterCapture(shotId: nil, skewMs: 0, target: sync.captureTarget())
-            } label: {
-                ZStack {
-                    Circle()
-                        .stroke(sync.isConnected ? Color.cyan : (shutterLooksReady ? Color.orange : Color.gray), lineWidth: 4)
-                        .frame(width: 74, height: 74)
-                    Circle()
-                        .fill(shutterLooksReady ? Color.white : Color.gray.opacity(0.5))
-                        .frame(width: 60, height: 60)
-                    if camera.isCapturingBracket || pipelineFull {
-                        ProgressView()
-                            .tint(.black)
-                    }
-                }
-            }
-            .disabled(!canCapture)
-            .accessibilityLabel(focusStackEnabled ? "Capture 3× Focus Stack" : "Capture 48MP Photo")
-
+            shutterButton
             Spacer()
-
-            // Right: opens the Studio / AutoRig menu. It never takes a photo.
-            Button {
-                link.sheet = .connection
-            } label: {
-                VStack(spacing: 2) {
-                    Image(systemName: sync.isConnected ? "bolt.horizontal.circle.fill" : "wifi.exclamationmark")
-                        .font(.subheadline)
-                    Text(sync.isConnected ? "Rig Sync" : "Pair")
-                        .font(.caption2.bold())
-                }
-                .frame(width: 72, height: 48)
-                .background(sync.isConnected ? Color.green.opacity(0.22) : Color.orange.opacity(0.22))
-                .foregroundColor(sync.isConnected ? .green : .orange)
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-            }
-            .accessibilityLabel(sync.isConnected
-                ? "Open Rig Sync and Studio Connection menu"
-                : "Pair with OrbitScan Studio")
+            rigButton
         }
         .padding(.vertical, 6)
+    }
+
+    /// The same controls for the thumb when the phone lies on its side.
+    private var landscapeRail: some View {
+        VStack(spacing: 8) {
+            Button {
+                showManualControls = true
+            } label: {
+                dockLabel("Settings", icon: "slider.horizontal.3", height: 44, fill: Color.white.opacity(0.08), tint: .white)
+            }
+            .accessibilityLabel("Camera Settings")
+            stackButton
+            Spacer(minLength: 0)
+            shutterButton
+            Spacer(minLength: 0)
+            rigButton
+            // As tall as the button above, so the shutter sits in the middle.
+            Color.clear.frame(width: 72, height: 44).layoutPriority(-1)
+        }
+        .frame(width: 88)
+    }
+
+    private func dockLabel(_ text: String, icon: String, height: CGFloat, fill: Color, tint: Color) -> some View {
+        VStack(spacing: 2) {
+            Image(systemName: icon)
+                .font(.subheadline)
+            Text(text)
+                .font(.caption2.bold())
+        }
+        .frame(width: 72, height: height)
+        .background(fill)
+        .foregroundColor(tint)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var stackButton: some View {
+        Button {
+            focusStackEnabled.toggle()
+        } label: {
+            dockLabel(
+                focusStackEnabled ? "3× Stack" : "Single", icon: "square.stack.3d.up.fill", height: 44,
+                fill: focusStackEnabled ? Color.cyan.opacity(0.25) : Color.white.opacity(0.08),
+                tint: focusStackEnabled ? .cyan : .white
+            )
+        }
+    }
+
+    private var shutterButton: some View {
+        Button {
+            triggerShutterCapture(shotId: nil, skewMs: 0, target: sync.captureTarget())
+        } label: {
+            ZStack {
+                Circle()
+                    .stroke(sync.isConnected ? Color.cyan : (shutterLooksReady ? Color.orange : Color.gray), lineWidth: 4)
+                    .frame(width: 74, height: 74)
+                Circle()
+                    .fill(shutterLooksReady ? Color.white : Color.gray.opacity(0.5))
+                    .frame(width: 60, height: 60)
+                if camera.isCapturingBracket || pipelineFull {
+                    ProgressView()
+                        .tint(.white)
+                }
+            }
+        }
+        .disabled(!canCapture)
+        .accessibilityLabel(focusStackEnabled ? "Capture 3× Focus Stack" : "Capture Photo")
+    }
+
+    /// Opens the Studio / AutoRig menu. It never takes a photo.
+    private var rigButton: some View {
+        Button {
+            link.sheet = .connection
+        } label: {
+            dockLabel(
+                sync.isConnected ? "Rig Sync" : "Pair",
+                icon: sync.isConnected ? "bolt.horizontal.circle.fill" : "wifi.exclamationmark", height: 44,
+                fill: sync.isConnected ? Color.green.opacity(0.22) : Color.orange.opacity(0.22),
+                tint: sync.isConnected ? .green : .orange
+            )
+        }
+        .accessibilityLabel(sync.isConnected
+            ? "Open Rig Sync and Studio Connection menu"
+            : "Pair with OrbitScan Studio")
     }
 
     // MARK: - Helpers
@@ -391,6 +651,13 @@ struct CaptureView: View {
     private var exposureSummaryText: String {
         let denom = max(1, Int((1.0 / max(0.0001, camera.currentShutterSeconds)).rounded()))
         return String(format: "ISO %.0f · 1/%ds · F %.2f", camera.currentISO, denom, camera.currentLensPosition)
+    }
+
+    private func showNotice(_ new: CameraNotice) {
+        withAnimation(.easeOut(duration: 0.15)) { notice = new }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+            if notice == new { withAnimation(.easeOut(duration: 0.3)) { notice = nil } }
+        }
     }
 
     private func showPhotoNote(_ note: StudioStore.PhotoNote?) {

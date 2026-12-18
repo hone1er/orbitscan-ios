@@ -441,7 +441,7 @@ private struct ShareSection: View {
             }
             .stepButton(isNext: NextStep.of(project) == .useModel)
             .disabled(!canShare || isBusy)
-            .sheet(item: $shared) { ActivitySheet(url: $0.url).presentationDetents([.medium, .large]) }
+            .sheet(item: $shared) { ActivitySheet(url: $0.url) }
             if let stepPath = project.stepPath {
                 Button { share(stepPath, "step") } label: { Label("Share Editable CAD (STEP)", systemImage: "square.and.pencil") }
                     .disabled(!canShare || isBusy)

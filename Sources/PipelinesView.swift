@@ -285,7 +285,7 @@ struct PipelineRunView: View {
         .navigationTitle(run?.name ?? "Run")
         .navigationBarTitleDisplayMode(.inline)
         .quickLookPreview($preview)
-        .sheet(item: $shared) { ActivitySheet(url: $0.url).presentationDetents([.medium, .large]) }
+        .sheet(item: $shared) { ActivitySheet(url: $0.url) }
         .refreshable { await store.loadRun(id) }
         .task(id: run?.isActive) {
             // Most steps take a second or two, so follow closely while this screen is open.

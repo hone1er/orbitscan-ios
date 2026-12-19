@@ -85,6 +85,91 @@ for state in ["completed", "failed", "cancelled", "interrupted", "handoff_ready"
 }
 check(job("failed", #""error":"CAD rebuild failed QA (Grade=FAIL)""#).problemText?.contains("Grade") == false, "check names are not shown to users")
 
+// MARK: CAD context & per-face accuracy
+let defaultCtx = CadContext()
+check(defaultCtx.isDefault && defaultCtx.requestPayload() == nil, "default CAD context is omitted from the request payload")
+check(defaultCtx.drawerSummary == "Optional", "empty CAD context drawer summary says Optional")
+
+let customCtx = CadContext(
+    rebuildGoal: .functionalReplacement,
+    featureFlags: [.symmetricLR, .keepVentsLouvers],
+    criticalMeasurements: [.init(feature: "M4 bore", mm: 4.2)],
+    partFunction: "  Mounts to DIN rail  "
+)
+check(!customCtx.isDefault && customCtx.drawerSummary == "2 flags · 1 dim · 1 note", "active CAD context summarizes flags, dims, and note")
+let flagsAndDimOnly = CadContext(
+    featureFlags: [.keepVentsLouvers, .flatBaseForPrinting],
+    criticalMeasurements: [.init(feature: "Wall thickness", mm: 2.5)]
+)
+check(flagsAndDimOnly.drawerSummary == "2 flags · 1 dim", "drawer summary matches compact flags + dim format")
+if let payload = customCtx.requestPayload() {
+    check(payload["rebuild_goal"] as? String == "functional_replacement", "rebuild_goal serializes canonical key")
+    check((payload["feature_flags"] as? [String]) == ["keep_vents_louvers", "symmetric_lr"], "feature_flags serialize in canonical order")
+    let dimsPayload = payload["critical_measurements"] as? [[String: Any]] ?? []
+    check(dimsPayload.count == 1 && dimsPayload[0]["feature"] as? String == "M4 bore" && dimsPayload[0]["mm"] as? Double == 4.2,
+          "critical_measurements serialize feature and mm")
+    check(payload["part_function"] as? String == "Mounts to DIN rail", "part_function is trimmed")
+} else {
+    check(false, "non-default CAD context produces a payload")
+}
+
+let longFunction = String(repeating: "a", count: 450)
+check(CadContext(partFunction: longFunction).partFunction.count == 400, "part_function is capped at 400 characters")
+
+let blankRow = CadContext.MeasurementDraft(feature: "  ", mmText: "")
+check(blankRow.isBlank && blankRow.validationError == nil && blankRow.resolved == nil, "blank caliper row is dropped without error")
+let halfRowA = CadContext.MeasurementDraft(feature: "Hole", mmText: "")
+let halfRowB = CadContext.MeasurementDraft(feature: "", mmText: "5.5")
+check(halfRowA.validationError != nil && halfRowB.validationError != nil, "half-filled caliper rows fail validation")
+check(CadContext.MeasurementDraft(feature: "Too small", mmText: "0.05").validationError != nil, "measurement below 0.1 mm is rejected")
+check(CadContext.MeasurementDraft(feature: "Too big", mmText: "5000.1").validationError != nil, "measurement above 5000 mm is rejected")
+let commaRow = CadContext.MeasurementDraft(feature: "Slot width", mmText: "12,5")
+check(commaRow.validationError == nil && commaRow.resolved == .init(feature: "Slot width", mm: 12.5), "comma decimal caliper input is accepted")
+
+let lastCtxJson = """
+"last_cad_context":{
+  "rebuild_goal":"fit_dummy",
+  "feature_flags":["ignore_logos_text","unknown_future_flag","flat_base_for_printing"],
+  "critical_measurements":[
+    {"feature":"Outer width","mm":42.5},
+    {"feature":"Bad bool","mm":true},
+    {"feature":"Too small","mm":0.01},
+    {"feature":"","mm":10}
+  ],
+  "part_function":"  Enclosure lid  "
+}
+"""
+let withLastCtx = project(extra: lastCtxJson)
+check(withLastCtx.lastCadContext?.rebuildGoal == .fitDummy, "session.last_cad_context decodes rebuild_goal")
+check(withLastCtx.lastCadContext?.featureFlags == [.ignoreLogosText, .flatBaseForPrinting], "unknown feature flags are ignored safely")
+check(withLastCtx.lastCadContext?.criticalMeasurements == [.init(feature: "Outer width", mm: 42.5)], "invalid measurements are filtered on decode")
+check(withLastCtx.lastCadContext?.partFunction == "Enclosure lid", "last_cad_context trims part_function")
+check(project().lastCadContext == nil, "project without last_cad_context decodes nil")
+check(withLastCtx != project(), "ProjectDetail equality tracks lastCadContext")
+
+check(CadFaceStatus.of(0.50) == .good && CadFaceStatus.of(0.51) == .warn, "0.50 mm is good, above 0.50 mm is warn")
+check(CadFaceStatus.of(1.50) == .warn && CadFaceStatus.of(1.51) == .miss, "1.50 mm is warn, above 1.50 mm is miss")
+check(CadFaceStatus.of(nil) == .missing, "nil face value is missing")
+
+let jobNoFaces = job("completed", #""deviation":{"grade":"PASS","p95_mm":0.3}"#)
+check(jobNoFaces.perFaceMm.isEmpty && !jobNoFaces.hasAccuracyIssues && jobNoFaces.missedFaceHintText == nil,
+      "PASS job without per_face_mm has no accuracy strip or issues")
+
+let jobAllNullFaces = job("completed", #""deviation":{"grade":"PASS","per_face_mm":{"top":null,"bottom":true}}"#)
+check(jobAllNullFaces.perFaceMm.isEmpty, "all-null or boolean per_face_mm entries leave strip empty")
+
+let jobMixedFaces = job("completed", #""deviation":{"grade":"WARN","p95_mm":1.8,"per_face_mm":{"top":0.42,"bottom":null,"front":1.50,"back":2.15,"left":0.85,"right":0.50}}"#)
+check(jobMixedFaces.perFaceMm.count == 5 && jobMixedFaces.perFaceMm[.bottom] == nil, "per_face_mm decodes numeric faces and omits nil")
+check(jobMixedFaces.missedFaces.map(\.face) == [.back, .front, .left], "missed faces are ordered worst-first above 0.50 mm")
+check(jobMixedFaces.hasAccuracyIssues, "faces above 0.50 mm flag accuracy issues")
+check(jobMixedFaces.missedFaceHintText?.contains("Back (2.15 mm), Front (1.50 mm), Left (0.85 mm)") == true,
+      "missed-face hint lists worst-first missed faces")
+
+let jobFailNoFaces = job("failed", #""deviation":{"grade":"FAIL","p95_mm":2.4}"#)
+check(jobFailNoFaces.perFaceMm.isEmpty && jobFailNoFaces.hasAccuracyIssues && jobFailNoFaces.missedFaceHintText != nil,
+      "FAIL job without per_face_mm still offers fallback missed-face hint")
+check(jobMixedFaces != jobNoFaces, "CadJob equality tracks perFaceMm and grade")
+
 // MARK: CAD setup
 func setup(_ provider: String, kind: String = "cloud", key: Bool = true, exec: Bool = false, url: String = "", configured: Bool = true) -> CadPlan {
     CadSetup(json("""

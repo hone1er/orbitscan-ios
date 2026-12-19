@@ -352,7 +352,12 @@ final class StudioStore: ObservableObject {
 
     /// Photos go along only when the user asked for it for this rebuild.
     func startCad(
-        _ plan: CadPlan, material: String, notes: String, includeScanPhotos: Bool = false, scanPhotoCount: Int = 8
+        _ plan: CadPlan,
+        material: String,
+        notes: String,
+        includeScanPhotos: Bool = false,
+        scanPhotoCount: Int = 8,
+        cadContext: CadContext? = nil
     ) async -> Bool {
         await run(.cad) {
             guard let project = self.project else { return }
@@ -363,6 +368,9 @@ final class StudioStore: ObservableObject {
             ]
             if includeScanPhotos { body["scan_photo_count"] = scanPhotoCount }
             if !notes.isEmpty { body["notes"] = notes }
+            if let contextPayload = cadContext?.requestPayload() {
+                body["cad_context"] = contextPayload
+            }
             // For this rebuild only. Studio's own setup, and the key in it, stay as they are.
             if let provider = plan.provider {
                 body["ai_provider"] = provider.id

@@ -21,17 +21,43 @@ struct CadView: View {
     /// Off each time, because photos show more than the part.
     @State private var includeScanPhotos = false
     @State private var scanPhotoCount = 8
+    @State private var rebuildGoal: CadContext.RebuildGoal = .exactReplica
+    @State private var featureFlags: Set<CadContext.FeatureFlag> = []
+    @State private var partFunction = ""
+    @State private var measurementRows: [CadContext.MeasurementDraft] = []
+    @State private var showDetailDrawer = false
+    @State private var hydratedProjectId: String?
+    @State private var isContextDirty = false
     @State private var zoomed: ZoomedPicture?
+    @FocusState private var editingMessage: Bool
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     private static let materials = ["PLA", "PETG", "ABS", "ASA", "TPU", "Nylon"]
+    private static let changesScrollID = "cad-changes-field"
     private var isBusy: Bool { store.busy.contains(.cad) }
+    private var hasInvalidMeasurement: Bool { measurementRows.contains { $0.validationError != nil } }
+    private var hasAnyDrawerInput: Bool {
+        !partFunction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !featureFlags.isEmpty
+            || !measurementRows.isEmpty
+    }
+    private var currentCadContext: CadContext {
+        CadContext(
+            rebuildGoal: rebuildGoal,
+            featureFlags: featureFlags,
+            criticalMeasurements: measurementRows.compactMap(\.resolved),
+            partFunction: partFunction
+        )
+    }
 
     var body: some View {
-        List {
-            if let job = store.cadJob, !startingOver {
-                jobSections(job)
-            } else {
-                startSections
+        ScrollViewReader { proxy in
+            List {
+                if let job = store.cadJob, !startingOver {
+                    jobSections(job, scrollProxy: proxy)
+                } else {
+                    startSections
+                }
             }
         }
         .navigationTitle("Rebuild as CAD")
@@ -40,6 +66,8 @@ struct CadView: View {
             await store.loadCad()
             await store.loadLocalModels()
         }
+        .onChange(of: store.project?.id, initial: true) { hydrateContext(from: store.project) }
+        .onChange(of: store.project?.lastCadContext) { hydrateContext(from: store.project) }
         .refreshable { await store.loadLocalModels() }
         .sheet(isPresented: $addingKey) {
             if let setup = store.cadSetup {
@@ -61,6 +89,21 @@ struct CadView: View {
             let plan = setup.plan(choice)
             aiSection(setup, plan)
             Section {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Rebuild Goal")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Picker("Rebuild Goal", selection: goalBinding) {
+                        ForEach(CadContext.RebuildGoal.allCases) { goal in
+                            Text(goal.title).tag(goal)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    Text(rebuildGoal.hint)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 2)
                 Picker("Material", selection: $material) {
                     ForEach(Self.materials, id: \.self) { Text($0) }
                 }
@@ -69,6 +112,7 @@ struct CadView: View {
             } footer: {
                 if !hasRealSize { Text("Set the real size of the model first. The CAD model is built to exact dimensions.") }
             }
+            detailDrawerSection
             if hasPhotos {
                 Section {
                     Toggle("Include scan photos", isOn: $includeScanPhotos)
@@ -90,8 +134,16 @@ struct CadView: View {
                     .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent).controlSize(.large)
-                .disabled(plan.problem != nil || !hasRealSize || isBusy || (typingModel && typedModel.isEmpty))
+                .disabled(
+                    plan.problem != nil || !hasRealSize || isBusy
+                        || (typingModel && typedModel.isEmpty) || hasInvalidMeasurement
+                )
                 if startingOver { Button("Back to the Last Result") { startingOver = false } }
+            } footer: {
+                if hasInvalidMeasurement {
+                    Text("Finish or remove incomplete caliper dimensions before starting.")
+                        .foregroundStyle(.red)
+                }
             }
         } else {
             HStack {
@@ -202,20 +254,214 @@ struct CadView: View {
     }
 
     private func start(_ plan: CadPlan) {
+        guard !hasInvalidMeasurement else { return }
+        let context = currentCadContext
         Task {
             if await store.startCad(
-                plan, material: material, notes: notes.trimmingCharacters(in: .whitespacesAndNewlines),
-                includeScanPhotos: hasPhotos && includeScanPhotos, scanPhotoCount: scanPhotoCount
+                plan,
+                material: material,
+                notes: notes.trimmingCharacters(in: .whitespacesAndNewlines),
+                includeScanPhotos: hasPhotos && includeScanPhotos,
+                scanPhotoCount: scanPhotoCount,
+                cadContext: context
             ) {
+                isContextDirty = false
                 startingOver = false
             }
+        }
+    }
+
+    // MARK: CAD Context Drawer
+
+    private var goalBinding: Binding<CadContext.RebuildGoal> {
+        Binding(
+            get: { rebuildGoal },
+            set: { newGoal in
+                guard rebuildGoal != newGoal else { return }
+                rebuildGoal = newGoal
+                isContextDirty = true
+            }
+        )
+    }
+
+    private var partFunctionBinding: Binding<String> {
+        Binding(
+            get: { partFunction },
+            set: { raw in
+                let clamped = raw.count > CadContext.maxPartFunctionLength
+                    ? String(raw.prefix(CadContext.maxPartFunctionLength))
+                    : raw
+                guard partFunction != clamped else { return }
+                partFunction = clamped
+                isContextDirty = true
+            }
+        )
+    }
+
+    private var detailDrawerSection: some View {
+        Section {
+            DisclosureGroup(isExpanded: $showDetailDrawer) {
+                TextField("What does it fit or do?", text: partFunctionBinding)
+                    .lineLimit(1)
+
+                ChipFlowLayout(spacing: 8) {
+                    ForEach(CadContext.FeatureFlag.allCases) { flag in
+                        featureChip(flag)
+                    }
+                }
+                .padding(.vertical, 4)
+
+                ForEach(measurementRows) { row in
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            TextField("Feature (e.g. M4 bore)", text: measurementFeatureBinding(for: row.id))
+                                .textFieldStyle(.roundedBorder)
+                            TextField("mm", text: measurementMmBinding(for: row.id))
+                                .keyboardType(.decimalPad)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 78)
+                                .multilineTextAlignment(.trailing)
+                            Text("mm")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                            Button {
+                                removeMeasurement(row.id)
+                            } label: {
+                                Image(systemName: "minus.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Remove dimension")
+                        }
+                        if let error = row.validationError {
+                            Text(error)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+
+                Button {
+                    addMeasurement()
+                } label: {
+                    Label("Add Caliper Dimension", systemImage: "plus.circle")
+                }
+                .disabled(measurementRows.count >= CadContext.maxMeasurements)
+
+                if hasAnyDrawerInput {
+                    Button("Reset Details", role: .destructive) {
+                        resetDetails()
+                    }
+                    .font(.subheadline)
+                }
+            } label: {
+                HStack {
+                    Text("Help the AI Nail Small Details")
+                    Spacer(minLength: 8)
+                    Text(currentCadContext.drawerSummary)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func featureChip(_ flag: CadContext.FeatureFlag) -> some View {
+        let selected = featureFlags.contains(flag)
+        return Button {
+            if selected {
+                featureFlags.remove(flag)
+            } else {
+                featureFlags.insert(flag)
+            }
+            isContextDirty = true
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .font(.subheadline)
+                    .foregroundStyle(selected ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                Text(flag.title)
+                    .font(.subheadline)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .frame(minHeight: 36)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(selected ? AnyShapeStyle(.tint.opacity(0.16)) : AnyShapeStyle(Color(.secondarySystemFill)))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(selected ? AnyShapeStyle(.tint.opacity(0.45)) : AnyShapeStyle(Color.clear), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func measurementFeatureBinding(for id: UUID) -> Binding<String> {
+        Binding(
+            get: { measurementRows.first(where: { $0.id == id })?.feature ?? "" },
+            set: { value in
+                guard let idx = measurementRows.firstIndex(where: { $0.id == id }) else { return }
+                measurementRows[idx].feature = value
+                isContextDirty = true
+            }
+        )
+    }
+
+    private func measurementMmBinding(for id: UUID) -> Binding<String> {
+        Binding(
+            get: { measurementRows.first(where: { $0.id == id })?.mmText ?? "" },
+            set: { value in
+                guard let idx = measurementRows.firstIndex(where: { $0.id == id }) else { return }
+                measurementRows[idx].mmText = value
+                isContextDirty = true
+            }
+        )
+    }
+
+    private func addMeasurement() {
+        guard measurementRows.count < CadContext.maxMeasurements else { return }
+        measurementRows.append(CadContext.MeasurementDraft())
+        isContextDirty = true
+    }
+
+    private func removeMeasurement(_ id: UUID) {
+        measurementRows.removeAll { $0.id == id }
+        isContextDirty = true
+    }
+
+    private func resetDetails() {
+        partFunction = ""
+        featureFlags = []
+        measurementRows = []
+        isContextDirty = true
+    }
+
+    private func hydrateContext(from project: ProjectDetail?) {
+        guard let project else { return }
+        let switchedProject = project.id != hydratedProjectId
+        if switchedProject {
+            hydratedProjectId = project.id
+            isContextDirty = false
+            showDetailDrawer = false
+        }
+        guard switchedProject || !isContextDirty else { return }
+        let context = project.lastCadContext ?? CadContext()
+        rebuildGoal = context.rebuildGoal
+        featureFlags = context.featureFlags
+        partFunction = context.partFunction
+        measurementRows = context.criticalMeasurements.map {
+            CadContext.MeasurementDraft(feature: $0.feature, mmText: CadContext.formatMeasurementMm($0.mm))
         }
     }
 
     // MARK: Job
 
     @ViewBuilder
-    private func jobSections(_ job: CadJob) -> some View {
+    private func jobSections(_ job: CadJob, scrollProxy: ScrollViewProxy) -> some View {
         Section {
             VStack(alignment: .leading, spacing: 8) {
                 Label(job.title, systemImage: icon(job)).font(.headline).foregroundStyle(color(job))
@@ -240,17 +486,37 @@ struct CadView: View {
                 Button("Stop the Rebuild", role: .destructive) { confirmCancel = true }.disabled(isBusy)
             }
         }
-        if let path = job.picturePath, !job.isActive {
+        if !job.isActive && (job.picturePath != nil || !job.perFaceMm.isEmpty || job.hasAccuracyIssues) {
             Section {
-                Button { zoomed = ZoomedPicture(path: path, version: pictureVersion(job)) } label: {
-                    StudioPicture(store: store, path: path, version: pictureVersion(job), fills: false)
-                        .frame(maxWidth: .infinity, minHeight: 180)
+                if let path = job.picturePath {
+                    Button { zoomed = ZoomedPicture(path: path, version: pictureVersion(job)) } label: {
+                        StudioPicture(store: store, path: path, version: pictureVersion(job), fills: false)
+                            .frame(maxWidth: .infinity, minHeight: 180)
+                    }
+                    .accessibilityLabel("Compare the CAD model with the scan")
                 }
-                .accessibilityLabel("Compare the CAD model with the scan")
                 if let distance = job.distanceMm {
                     LabeledContent("Difference from the scan") { Text(String(format: "up to %.2f mm", distance)) }
                 }
+                if !job.perFaceMm.isEmpty {
+                    perFaceAccuracyStrip(job.perFaceMm)
+                }
                 if let size = job.size { LabeledContent("Size", value: size.text) }
+                if job.hasAccuracyIssues {
+                    if canAskForChanges(job) {
+                        Button {
+                            refineMissedAreas(job, scrollProxy: scrollProxy)
+                        } label: {
+                            Label("Refine Missed Areas", systemImage: "wand.and.stars")
+                        }
+                    } else {
+                        Button {
+                            retryWithMissedFaceHints(job)
+                        } label: {
+                            Label("Retry with Missed-Face Hints", systemImage: "arrow.clockwise")
+                        }
+                    }
+                }
             } header: {
                 Text("Result")
             } footer: {
@@ -288,6 +554,104 @@ struct CadView: View {
         !job.isActive && job.status != .waitingForAgent && !isOutdated(job) && job.file("rebuilt_cad_mm.stl") != nil
     }
 
+    private func perFaceAccuracyStrip(_ perFaceMm: [CadFace: Double]) -> some View {
+        let columns = Array(
+            repeating: GridItem(.flexible(), spacing: 8),
+            count: verticalSizeClass == .compact ? 6 : 3
+        )
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("Per-Face Accuracy")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            LazyVGrid(columns: columns, spacing: 8) {
+                ForEach(CadFace.allCases) { face in
+                    faceAccuracyCell(face: face, mm: perFaceMm[face])
+                }
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func faceAccuracyCell(face: CadFace, mm: Double?) -> some View {
+        let status = CadFaceStatus.of(mm)
+        let color: Color
+        let symbol: String
+        let valueText: String
+        let voiceOverStatus: String
+        switch status {
+        case .good:
+            color = .green
+            symbol = "✓"
+            valueText = mm.map { String(format: "%.2f mm", $0) } ?? "—"
+            voiceOverStatus = "\(valueText), within tolerance"
+        case .warn:
+            color = .orange
+            symbol = "!"
+            valueText = mm.map { String(format: "%.2f mm", $0) } ?? "—"
+            voiceOverStatus = "\(valueText), moderate difference"
+        case .miss:
+            color = .red
+            symbol = "✕"
+            valueText = mm.map { String(format: "%.2f mm", $0) } ?? "—"
+            voiceOverStatus = "\(valueText), needs refinement"
+        case .missing:
+            color = .secondary
+            symbol = "—"
+            valueText = "—"
+            voiceOverStatus = "not measured"
+        }
+        return VStack(spacing: 3) {
+            Text(face.title)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+            HStack(spacing: 3) {
+                Text(symbol)
+                    .font(.caption.bold())
+                    .foregroundStyle(color)
+                if status != .missing {
+                    Text(valueText)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 44)
+        .padding(.horizontal, 4)
+        .padding(.vertical, 4)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(status == .missing ? Color(.secondarySystemFill) : color.opacity(0.12))
+        )
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(face.title): \(voiceOverStatus)")
+    }
+
+    private func refineMissedAreas(_ job: CadJob, scrollProxy: ScrollViewProxy) {
+        if message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let hint = job.missedFaceHintText {
+            message = hint
+        }
+        withAnimation {
+            scrollProxy.scrollTo(Self.changesScrollID, anchor: .center)
+        }
+        editingMessage = true
+    }
+
+    private func retryWithMissedFaceHints(_ job: CadJob) {
+        if let hint = job.missedFaceHintText {
+            let trimmed = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                notes = hint
+            } else if !trimmed.contains(hint) {
+                notes = "\(trimmed)\n\(hint)"
+            }
+        }
+        showDetailDrawer = true
+        startingOver = true
+    }
+
     private func messageSection(_ job: CadJob) -> some View {
         let isReply = job.status == .waitingForReply
         return Section {
@@ -296,6 +660,8 @@ struct CadView: View {
                 text: $message, axis: .vertical
             )
             .lineLimit(2...6)
+            .focused($editingMessage)
+            .id(Self.changesScrollID)
             Button(isReply ? "Send the Answer" : "Ask for Changes") { send(isReply: isReply) }
                 .disabled(message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isBusy || (isReply && !job.canReply))
         } header: {
@@ -397,6 +763,57 @@ private struct CadKeySheet: View {
         Task {
             if await store.saveKey(cleaned, for: plan) { onSaved() }
             dismiss()
+        }
+    }
+}
+
+/// Wraps toggle chips across rows while respecting each chip's natural height.
+private struct ChipFlowLayout: Layout {
+    var spacing: CGFloat = 8
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var usedWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+            let width = min(size.width, maxWidth)
+            if x > 0 && x + width > maxWidth {
+                x = 0
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            usedWidth = max(usedWidth, x + width)
+            rowHeight = max(rowHeight, size.height)
+            x += width + spacing
+        }
+        return CGSize(width: maxWidth.isFinite ? maxWidth : usedWidth, height: y + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let maxWidth = bounds.width
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+            let width = min(size.width, maxWidth)
+            if x > 0 && x + width > maxWidth {
+                x = 0
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            subview.place(
+                at: CGPoint(x: bounds.minX + x, y: bounds.minY + y),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: width, height: size.height)
+            )
+            rowHeight = max(rowHeight, size.height)
+            x += width + spacing
         }
     }
 }

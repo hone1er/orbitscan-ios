@@ -12,6 +12,12 @@ struct JSON {
     var exists: Bool { raw != nil }
     var array: [JSON] { (raw as? [Any])?.map(JSON.init) ?? [] }
     var double: Double? { (raw as? NSNumber)?.doubleValue }
+    /// Finite numeric value, refusing JSON booleans (`true`/`false`) that bridge to `NSNumber`.
+    var finiteNumber: Double? {
+        guard let num = raw as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() else { return nil }
+        let value = num.doubleValue
+        return value.isFinite ? value : nil
+    }
     var int: Int? { (raw as? NSNumber)?.intValue }
     var bool: Bool { (raw as? NSNumber)?.boolValue ?? false }
     /// Nil for an empty text, so callers can use `??`.
@@ -231,6 +237,8 @@ struct ProjectDetail: Equatable {
     let stepPath: String?
     /// Changes whenever a model file may have changed, so a stale one is never shown or shared.
     let modelVersion: String
+    /// Structured CAD context remembered by Studio from the last rebuild of this project, if any.
+    let lastCadContext: CadContext?
 
     init?(_ json: JSON) {
         guard let id = json["id"].string else { return nil }
@@ -278,12 +286,14 @@ struct ProjectDetail: Equatable {
             return Self.stableHash(data)
         }
         modelVersion = ([id, handoff["best_stl"]["size_bytes"].int.map(String.init) ?? "-"] + parts).joined(separator: "|")
+        lastCadContext = CadContext(json["last_cad_context"])
     }
 
     static func == (a: ProjectDetail, b: ProjectDetail) -> Bool {
         a.id == b.id && a.name == b.name && a.photos == b.photos && a.build == b.build && a.model == b.model
             && a.coverage == b.coverage && a.files == b.files && a.bestFile == b.bestFile
-            && a.acceptedCadJobId == b.acceptedCadJobId && a.stepPath == b.stepPath && a.modelVersion == b.modelVersion && a.matPreset == b.matPreset
+            && a.acceptedCadJobId == b.acceptedCadJobId && a.stepPath == b.stepPath && a.modelVersion == b.modelVersion
+            && a.matPreset == b.matPreset && a.lastCadContext == b.lastCadContext
     }
 
     private static func stableHash(_ data: Data) -> String {
@@ -496,6 +506,224 @@ struct CadPlan: Equatable {
     let problem: String?
 }
 
+/// Optional structured hints sent with a CAD rebuild so the AI keeps critical features and tolerances.
+struct CadContext: Equatable {
+    static let maxMeasurements = 12
+    static let maxPartFunctionLength = 400
+    static let minMeasurementMm = 0.1
+    static let maxMeasurementMm = 5000.0
+
+    enum RebuildGoal: String, CaseIterable, Identifiable, Equatable {
+        case exactReplica = "exact_replica"
+        case functionalReplacement = "functional_replacement"
+        case fitDummy = "fit_dummy"
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .exactReplica: return "Exact Replica"
+            case .functionalReplacement: return "Functional"
+            case .fitDummy: return "Fit Dummy"
+            }
+        }
+
+        var hint: String {
+            switch self {
+            case .exactReplica: return "Matches the scan’s shape and fine surface details closely."
+            case .functionalReplacement: return "Prioritizes mounting features, tolerances, and clean printable geometry."
+            case .fitDummy: return "Fast outer envelope and clearance check without small cosmetic details."
+            }
+        }
+    }
+
+    enum FeatureFlag: String, CaseIterable, Identifiable, Equatable, Hashable {
+        case keepVentsLouvers = "keep_vents_louvers"
+        case keepButtonsRecesses = "keep_buttons_recesses"
+        case ignoreMovableClipsHooks = "ignore_movable_clips_hooks"
+        case ignoreLogosText = "ignore_logos_text"
+        case flatBaseForPrinting = "flat_base_for_printing"
+        case symmetricLR = "symmetric_lr"
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .keepVentsLouvers: return "Keep vents / louvers"
+            case .keepButtonsRecesses: return "Keep buttons / recesses"
+            case .ignoreMovableClipsHooks: return "Ignore movable clips / hooks"
+            case .ignoreLogosText: return "Ignore logos / text"
+            case .flatBaseForPrinting: return "Flat base for printing"
+            case .symmetricLR: return "Symmetric L ↔ R"
+            }
+        }
+    }
+
+    struct CriticalMeasurement: Equatable {
+        let feature: String
+        let mm: Double
+    }
+
+    /// Editable form row for one caliper measurement. Blank rows are dropped; half-filled rows block submit.
+    struct MeasurementDraft: Identifiable, Equatable {
+        let id: UUID
+        var feature: String
+        var mmText: String
+
+        init(id: UUID = UUID(), feature: String = "", mmText: String = "") {
+            self.id = id
+            self.feature = feature
+            self.mmText = mmText
+        }
+
+        var trimmedFeature: String { feature.trimmingCharacters(in: .whitespacesAndNewlines) }
+        var trimmedMm: String { mmText.trimmingCharacters(in: .whitespacesAndNewlines) }
+        var isBlank: Bool { trimmedFeature.isEmpty && trimmedMm.isEmpty }
+        var parsedMm: Double? { CadContext.parseMeasurementMm(mmText) }
+
+        var validationError: String? {
+            guard !isBlank else { return nil }
+            if trimmedFeature.isEmpty { return "Enter what this measurement is for." }
+            if trimmedMm.isEmpty { return "Enter a size in mm (0.1–5000)." }
+            guard parsedMm != nil else { return "Enter a size between 0.1 and 5000 mm." }
+            return nil
+        }
+
+        var resolved: CriticalMeasurement? {
+            guard !isBlank, !trimmedFeature.isEmpty, let mm = parsedMm else { return nil }
+            return CriticalMeasurement(feature: trimmedFeature, mm: mm)
+        }
+    }
+
+    var rebuildGoal: RebuildGoal
+    var featureFlags: Set<FeatureFlag>
+    var criticalMeasurements: [CriticalMeasurement]
+    var partFunction: String
+
+    init(
+        rebuildGoal: RebuildGoal = .exactReplica,
+        featureFlags: Set<FeatureFlag> = [],
+        criticalMeasurements: [CriticalMeasurement] = [],
+        partFunction: String = ""
+    ) {
+        self.rebuildGoal = rebuildGoal
+        self.featureFlags = featureFlags
+        self.criticalMeasurements = Array(criticalMeasurements.prefix(Self.maxMeasurements))
+        self.partFunction = Self.normalizedPartFunction(partFunction)
+    }
+
+    init?(_ json: JSON) {
+        guard json.raw is [String: Any] else { return nil }
+        rebuildGoal = json["rebuild_goal"].string.flatMap(RebuildGoal.init(rawValue:)) ?? .exactReplica
+        featureFlags = Set(json["feature_flags"].array.compactMap { $0.string.flatMap(FeatureFlag.init(rawValue:)) })
+        criticalMeasurements = Array(json["critical_measurements"].array.compactMap { item -> CriticalMeasurement? in
+            guard let feature = item["feature"].string,
+                  let mm = item["mm"].finiteNumber,
+                  (Self.minMeasurementMm...Self.maxMeasurementMm).contains(mm) else { return nil }
+            return CriticalMeasurement(feature: feature, mm: mm)
+        }.prefix(Self.maxMeasurements))
+        partFunction = Self.normalizedPartFunction(json["part_function"].string ?? "")
+    }
+
+    static func normalizedPartFunction(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > maxPartFunctionLength else { return trimmed }
+        return String(trimmed.prefix(maxPartFunctionLength)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func parseMeasurementMm(_ text: String) -> Double? {
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: ".")
+        guard !cleaned.isEmpty,
+              let value = Double(cleaned),
+              value.isFinite,
+              (minMeasurementMm...maxMeasurementMm).contains(value) else { return nil }
+        return value
+    }
+
+    static func formatMeasurementMm(_ value: Double) -> String {
+        if value.rounded() == value { return String(format: "%.0f", value) }
+        var text = String(format: "%.2f", value)
+        while text.contains(".") && (text.hasSuffix("0") || text.hasSuffix(".")) { text.removeLast() }
+        return text
+    }
+
+    var trimmedPartFunction: String { Self.normalizedPartFunction(partFunction) }
+
+    /// Completely default/empty: omit `cad_context` from the API payload so legacy Studio stays compatible.
+    var isDefault: Bool {
+        rebuildGoal == .exactReplica && featureFlags.isEmpty && criticalMeasurements.isEmpty && trimmedPartFunction.isEmpty
+    }
+
+    var drawerSummary: String {
+        var parts: [String] = []
+        if !featureFlags.isEmpty {
+            parts.append("\(featureFlags.count) \(featureFlags.count == 1 ? "flag" : "flags")")
+        }
+        if !criticalMeasurements.isEmpty {
+            parts.append("\(criticalMeasurements.count) \(criticalMeasurements.count == 1 ? "dim" : "dims")")
+        }
+        if !trimmedPartFunction.isEmpty {
+            parts.append("1 note")
+        }
+        return parts.isEmpty ? "Optional" : parts.joined(separator: " · ")
+    }
+
+    /// JSON dictionary for `POST /api/cad-agent/run`, or `nil` when completely default/empty.
+    func requestPayload() -> [String: Any]? {
+        guard !isDefault else { return nil }
+        let orderedFlags = FeatureFlag.allCases.filter { featureFlags.contains($0) }.map(\.rawValue)
+        let measurements: [[String: Any]] = Array(criticalMeasurements.prefix(Self.maxMeasurements)).compactMap { item in
+            let name = item.feature.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty,
+                  item.mm.isFinite,
+                  (Self.minMeasurementMm...Self.maxMeasurementMm).contains(item.mm) else { return nil }
+            return ["feature": name, "mm": item.mm]
+        }
+        return [
+            "rebuild_goal": rebuildGoal.rawValue,
+            "feature_flags": orderedFlags,
+            "critical_measurements": measurements,
+            "part_function": trimmedPartFunction,
+        ]
+    }
+}
+
+/// The six orthogonal sides reported by a CAD-vs-scan accuracy audit, in fixed display order.
+enum CadFace: String, CaseIterable, Identifiable, Equatable, Hashable {
+    case top, bottom, front, back, left, right
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .top: return "Top"
+        case .bottom: return "Bottom"
+        case .front: return "Front"
+        case .back: return "Back"
+        case .left: return "Left"
+        case .right: return "Right"
+        }
+    }
+}
+
+/// Visual tolerance bucket for one face in the post-job accuracy strip.
+enum CadFaceStatus: Equatable {
+    case good     // <= 0.50 mm
+    case warn     // <= 1.50 mm
+    case miss     // > 1.50 mm
+    case missing  // nil
+
+    static let goodThresholdMm = 0.50
+    static let warnThresholdMm = 1.50
+
+    static func of(_ mm: Double?) -> CadFaceStatus {
+        guard let mm, mm.isFinite else { return .missing }
+        if mm <= goodThresholdMm { return .good }
+        if mm <= warnThresholdMm { return .warn }
+        return .miss
+    }
+}
+
 /// One attempt at rebuilding the scan as an editable CAD model.
 struct CadJob: Identifiable, Equatable {
     enum Status: Equatable {
@@ -517,6 +745,8 @@ struct CadJob: Identifiable, Equatable {
     let grade: String?
     /// 95% of the surface is at most this far from the scan.
     let distanceMm: Double?
+    /// Per-face deviation in mm (`top`, `bottom`, `front`, `back`, `left`, `right`). Empty when absent or all nil.
+    let perFaceMm: [CadFace: Double]
     let size: PartSize?
     let accepted: Bool
     let revision: Int
@@ -547,6 +777,16 @@ struct CadJob: Identifiable, Equatable {
         error = json["error"].string
         grade = json["deviation"]["grade"].string
         distanceMm = json["deviation"]["p95_mm"].double
+        let rawFaces = json["deviation"]["per_face_mm"]
+        var decodedFaces: [CadFace: Double] = [:]
+        if rawFaces.raw is [String: Any] {
+            for face in CadFace.allCases {
+                if let value = rawFaces[face.rawValue].finiteNumber, value >= 0 {
+                    decodedFaces[face] = value
+                }
+            }
+        }
+        perFaceMm = decodedFaces
         size = PartSize(json["printability"]["extents_mm"])
         accepted = json["promoted"].bool
         revision = json["revision_count"].int ?? 0
@@ -559,7 +799,8 @@ struct CadJob: Identifiable, Equatable {
     static func == (a: CadJob, b: CadJob) -> Bool {
         a.id == b.id && a.status == b.status && a.stage == b.stage && a.progress == b.progress && a.seconds == b.seconds
             && a.activity == b.activity && a.log == b.log && a.question == b.question && a.accepted == b.accepted
-            && a.revision == b.revision && a.files.map(\.path) == b.files.map(\.path)
+            && a.revision == b.revision && a.grade == b.grade && a.distanceMm == b.distanceMm
+            && a.perFaceMm == b.perFaceMm && a.files.map(\.path) == b.files.map(\.path)
     }
 
     /// Studio is still working on it, so the app keeps asking for news.
@@ -602,6 +843,39 @@ struct CadJob: Identifiable, Equatable {
     func file(_ name: String) -> String? { files.first { $0.name == name }?.path }
     /// The picture that compares the CAD model with the scan.
     var picturePath: String? { file("cad_vs_scan_views.png") ?? file("rebuilt_cad_mm_views.png") }
+
+    /// Faces exceeding 0.50 mm, ordered worst-first (tie-breaking by fixed face order).
+    var missedFaces: [(face: CadFace, mm: Double)] {
+        let order = Dictionary(uniqueKeysWithValues: CadFace.allCases.enumerated().map { ($1, $0) })
+        return perFaceMm
+            .filter { $0.value > CadFaceStatus.goodThresholdMm }
+            .sorted { lhs, rhs in
+                if lhs.value != rhs.value { return lhs.value > rhs.value }
+                return (order[lhs.key] ?? 0) < (order[rhs.key] ?? 0)
+            }
+            .map { (face: $0.key, mm: $0.value) }
+    }
+
+    /// True when any face exceeds 0.50 mm or Studio graded the rebuild WARN or FAIL.
+    var hasAccuracyIssues: Bool {
+        if !missedFaces.isEmpty { return true }
+        let normalized = grade?.uppercased()
+        return normalized == "WARN" || normalized == "FAIL"
+    }
+
+    /// Pre-filled prompt hint listing worst-first missed faces, or a general accuracy hint on WARN/FAIL.
+    var missedFaceHintText: String? {
+        guard hasAccuracyIssues else { return nil }
+        let missed = missedFaces
+        if !missed.isEmpty {
+            let summary = missed.map { "\($0.face.title) (\(String(format: "%.2f", $0.mm)) mm)" }.joined(separator: ", ")
+            return "Focus on improving these sides that differed most from the scan: \(summary)."
+        }
+        if let distanceMm {
+            return "Tighten overall fit to the scan (currently up to \(String(format: "%.2f", distanceMm)) mm off)."
+        }
+        return "Tighten overall fit and fine detail accuracy against the scan."
+    }
 }
 
 struct Printer: Identifiable, Equatable {

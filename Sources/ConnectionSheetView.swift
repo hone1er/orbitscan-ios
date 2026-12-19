@@ -10,12 +10,31 @@ struct ConnectionSheetView: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var isSyncingClock = false
+    @State private var showAdvancedPin = false
     @AppStorage("orbitscan.staySignedIn") private var staySignedIn = false
     @State private var hasSavedToken = false
+
+    private var trimmedHubURL: String {
+        link.hubURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var pinValidation: CertPinValidation {
+        ConnectionValidation.validateCertPin(link.certPin)
+    }
+
+    private var statusDotColor: Color {
+        if sync.wantsConnection { return .orange }
+        if !sync.statusMessage.isEmpty && sync.statusMessage != "Disconnected" { return .red }
+        return .gray
+    }
 
     var body: some View {
         NavigationStack {
             Form {
+                if !sync.isConnected {
+                    statusSection
+                }
+
                 if sync.isConnected {
                     Section {
                         LabeledContent("Project", value: sync.studioScanName ?? "—")
@@ -127,11 +146,10 @@ struct ConnectionSheetView: View {
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-
-                    TextField("TLS Leaf SHA-256 Pin (optional)", text: $link.certPin)
-                        .font(.system(.footnote, design: .monospaced))
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                        .submitLabel(.go)
+                        .onSubmit {
+                            if !trimmedHubURL.isEmpty { link.connect(keepToken: staySignedIn) }
+                        }
                 } header: {
                     Text("Manual Connection")
                 } footer: {
@@ -140,7 +158,33 @@ struct ConnectionSheetView: View {
 
                 tokenSection
 
-                // 4. Persisted TOFU LAN TLS Certificates
+                // 4. Primary Connect / Disconnect Action
+                Section {
+                    Button {
+                        link.connect(keepToken: staySignedIn)
+                    } label: {
+                        HStack {
+                            Spacer()
+                            Text(sync.isConnected ? "Reconnect & Sync Clock" : "Connect to OrbitScan Studio")
+                                .font(.headline)
+                            Spacer()
+                        }
+                    }
+                    .disabled(trimmedHubURL.isEmpty)
+
+                    if sync.wantsConnection {
+                        Button("Disconnect", role: .destructive) {
+                            sync.disconnect()
+                        }
+                    }
+                } footer: {
+                    Text("Status: \(sync.statusMessage)")
+                }
+
+                // 5. Advanced TLS Certificate Pin
+                advancedPinSection
+
+                // 6. Persisted TOFU LAN TLS Certificates
                 if !sync.trustedLocalCerts.isEmpty {
                     Section {
                         ForEach(sync.trustedLocalCerts.keys.sorted(), id: \.self) { host in
@@ -165,44 +209,106 @@ struct ConnectionSheetView: View {
                         Text("Trusted Local Studio Certificates")
                     }
                 }
-
-                // 5. Connect / Disconnect Action
-                Section {
-                    Button {
-                        link.connect(keepToken: staySignedIn)
-                    } label: {
-                        HStack {
-                            Spacer()
-                            Text(sync.isConnected ? "Reconnect & Sync Clock" : "Connect to OrbitScan Studio")
-                                .font(.headline)
-                            Spacer()
-                        }
-                    }
-                    .disabled(link.hubURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                    if sync.wantsConnection {
-                        Button("Disconnect", role: .destructive) {
-                            sync.disconnect()
-                        }
-                    }
-                } footer: {
-                    Text("Status: \(sync.statusMessage)")
-                }
             }
             .navigationTitle("Studio Connection")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }
+                }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    if !sync.isConnected || link.hasPendingManualEdits {
+                        Button("Connect") {
+                            link.connect(keepToken: staySignedIn)
+                        }
+                        .disabled(trimmedHubURL.isEmpty)
+                    } else {
+                        Button("Done") { dismiss() }
+                    }
                 }
             }
             .onAppear {
+                showAdvancedPin = !link.certPin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 discovery.startBrowsing()
             }
             .onChange(of: savedTokenKey, initial: true) { hasSavedToken = sync.hasSavedToken(forURL: link.hubURL) }
             .onDisappear {
                 discovery.stopBrowsing()
             }
+        }
+    }
+
+    private var statusSection: some View {
+        Section {
+            HStack(alignment: .top, spacing: 10) {
+                Circle()
+                    .fill(statusDotColor)
+                    .frame(width: 10, height: 10)
+                    .padding(.top, 5)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(sync.statusMessage)
+                        .font(.subheadline)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if !trimmedHubURL.isEmpty {
+                        Text(trimmedHubURL)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            switch pinValidation {
+            case .invalid:
+                Label("Invalid TLS Pin set — blocking connection", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                Button("Clear TLS Pin", role: .destructive) {
+                    link.certPin = ""
+                }
+            case .valid:
+                Label("TLS Pin active", systemImage: "lock.shield.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                Button("Clear TLS Pin", role: .destructive) {
+                    link.certPin = ""
+                }
+            case .empty:
+                EmptyView()
+            }
+        } header: {
+            Text("Connection Status")
+        }
+    }
+
+    private var advancedPinSection: some View {
+        Section {
+            DisclosureGroup("Advanced: TLS Certificate Pin", isExpanded: $showAdvancedPin) {
+                TextField("64-char SHA-256 hex (leave blank normally)", text: $link.certPin)
+                    .font(.system(.footnote, design: .monospaced))
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+
+                switch pinValidation {
+                case .invalid(let hexCount):
+                    Text("Not a valid SHA-256 pin (\(hexCount)/64 hex chars). Leave this blank unless pinning a certificate — API tokens go in API Token above.")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                case .valid:
+                    Label("Valid 64-character SHA-256 certificate pin", systemImage: "checkmark.shield.fill")
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                case .empty:
+                    EmptyView()
+                }
+
+                if !link.certPin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Button("Clear Pin", role: .destructive) {
+                        link.certPin = ""
+                    }
+                }
+            }
+        } footer: {
+            Text("Leave blank for normal local pairing. Only set this when you want to pin a specific 64-character SHA-256 certificate fingerprint.")
         }
     }
 
@@ -220,8 +326,14 @@ struct ConnectionSheetView: View {
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .textContentType(.password)
+                .submitLabel(.go)
+                .onSubmit {
+                    if !trimmedHubURL.isEmpty { link.connect(keepToken: staySignedIn) }
+                }
             PasteButton(payloadType: String.self) { texts in
-                DispatchQueue.main.async { link.manualToken = texts.first ?? "" }
+                DispatchQueue.main.async {
+                    link.manualToken = (texts.first ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                }
             }
             Toggle("Stay signed in on this iPhone", isOn: $staySignedIn)
             if hasSavedToken {

@@ -239,6 +239,8 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     private var seenKeys: [String: String] = [:]
     /// Only the address the user chose may raise a trust prompt; other known addresses are tried silently.
     private var promptHost = ""
+    /// Fatal TLS failure captured during the current handshake attempt so `startAttempt()` can stop retrying and surface it.
+    private var fatalTLSError: (host: String, message: String)?
 
     // Connection state below is used only on the main thread.
     private var activeBase: String?
@@ -463,6 +465,27 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         return trustedLocalCerts[host.lowercased()]
     }
 
+    private func recordFatalTLSError(host: String, message: String) {
+        let cleanHost = Self.normalizedHost(host)
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = fatalTLSError, existing.host == promptHost, cleanHost != promptHost {
+            return
+        }
+        fatalTLSError = (cleanHost, message)
+    }
+
+    private func takeFatalTLSError(forPrimaryHost primaryHost: String?) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        defer { fatalTLSError = nil }
+        guard let fatalTLSError else { return nil }
+        if let primaryHost, fatalTLSError.host == Self.normalizedHost(primaryHost) {
+            return fatalTLSError.message
+        }
+        return fatalTLSError.message
+    }
+
     // MARK: - Auth
 
     /// The user typed a token next to the address. It waits until that Studio has shown its certificate.
@@ -521,12 +544,46 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             completion(nil, "HTTPS Studio URL required")
             return
         }
+        let host = Self.normalizedHost(URLComponents(string: base)?.host ?? base)
         var request = URLRequest(url: url)
         request.timeoutInterval = 5
-        urlSession.dataTask(with: request) { data, _, error in
+        urlSession.dataTask(with: request) { data, response, error in
+            if let error {
+                completion(
+                    nil,
+                    ConnectionValidation.describeProbeFailure(
+                        host: host,
+                        statusCode: nil,
+                        errorCode: (error as? URLError)?.code,
+                        localizedDescription: error.localizedDescription
+                    )
+                )
+                return
+            }
+            let status = (response as? HTTPURLResponse)?.statusCode
+            if let status, status != 200 {
+                completion(
+                    nil,
+                    ConnectionValidation.describeProbeFailure(
+                        host: host,
+                        statusCode: status,
+                        errorCode: nil,
+                        localizedDescription: nil
+                    )
+                )
+                return
+            }
             guard let data, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   obj["project_name"] != nil else {
-                completion(nil, error?.localizedDescription)
+                completion(
+                    nil,
+                    ConnectionValidation.describeProbeFailure(
+                        host: host,
+                        statusCode: status ?? 200,
+                        errorCode: nil,
+                        localizedDescription: nil
+                    )
+                )
                 return
             }
             completion(obj["auth_required"] as? Bool ?? false, nil)
@@ -597,7 +654,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
 
     private func allowTrustPrompt(for base: String) {
         lock.lock()
-        promptHost = URLComponents(string: base)?.host?.lowercased() ?? ""
+        promptHost = Self.normalizedHost(URLComponents(string: base)?.host ?? "")
         lock.unlock()
     }
 
@@ -617,7 +674,11 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             lastReportedResolution = res
         }
         guard let base = validatedHTTPSBaseURL() else {
-            statusMessage = "HTTPS Studio URL required (https://…)"
+            stopConnecting("HTTPS Studio URL required (e.g. https://mac-name.local:8443)")
+            return
+        }
+        if case .invalid(let hexCount) = ConnectionValidation.validateCertPin(pinnedCertSHA256) {
+            stopConnecting("Invalid TLS pin (\(hexCount)/64 hex chars). Clear Advanced → TLS Certificate Pin (API tokens go in API Token).")
             return
         }
         if !knownAddresses.contains(base) {
@@ -631,6 +692,9 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         retryActionAfterTrust = { [weak self] in
             self?.connectToHub(resolution: self?.lastReportedResolution)
         }
+        lock.lock()
+        fatalTLSError = nil
+        lock.unlock()
         allowTrustPrompt(for: base)
         wantsConnection = true
         UserDefaults.standard.set(true, forKey: Self.autoConnectStorageKey)
@@ -707,16 +771,20 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         liveFrameInFlight = false
     }
 
-    private func connectionLost() {
+    private func connectionLost(reason: String? = nil) {
         closeSocket()
         studioReady = false
         guard wantsConnection, pendingCertTrust == nil else { return }
         let delay = Self.reconnectDelays[min(failedAttempts, Self.reconnectDelays.count - 1)]
         failedAttempts += 1
         let waiting = uploads.waitingCount
-        statusMessage = waiting == 0
-            ? "Reconnecting to Studio…"
-            : "Reconnecting… \(waiting) photo\(waiting == 1 ? "" : "s") safe on this iPhone"
+        let detail = reason.flatMap { $0.isEmpty ? nil : $0 }
+        if waiting == 0 {
+            statusMessage = detail.map { "Reconnecting… \($0)" } ?? "Reconnecting to Studio…"
+        } else {
+            let suffix = detail.map { " (\($0))" } ?? ""
+            statusMessage = "Reconnecting… \(waiting) photo\(waiting == 1 ? "" : "s") safe on this iPhone\(suffix)"
+        }
         let retry = DispatchWorkItem { [weak self] in self?.startAttempt() }
         reconnectWork = retry
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: retry)
@@ -733,6 +801,9 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     private func startAttempt() {
         closeSocket()
         guard wantsConnection, pendingCertTrust == nil, let primary = validatedHTTPSBaseURL() else { return }
+        lock.lock()
+        fatalTLSError = nil
+        lock.unlock()
         let attempt = connectionAttempt
         var bases = [primary]
         bases += knownAddresses.filter { $0 != primary }
@@ -740,16 +811,33 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         // Try every known address at once (Wi-Fi, USB-C, .local) and use the first that answers.
         var remaining = bases.count
         var settled = false
+        var primaryError: String?
+        var anyError: String?
         for base in bases {
-            probe(base: base) { [weak self] needsAuth, _ in
+            probe(base: base) { [weak self] needsAuth, errorMessage in
                 DispatchQueue.main.async {
                     guard let self, self.connectionAttempt == attempt, !settled else { return }
                     remaining -= 1
                     if let needsAuth {
                         settled = true
                         self.openSession(base: base, needsAuth: needsAuth, attempt: attempt)
-                    } else if remaining == 0 {
-                        self.connectionLost()
+                    } else {
+                        if let errorMessage, !errorMessage.isEmpty {
+                            if base == primary {
+                                primaryError = errorMessage
+                            } else if anyError == nil {
+                                anyError = errorMessage
+                            }
+                        }
+                        if remaining == 0 {
+                            guard self.pendingCertTrust == nil else { return }
+                            let primaryHost = Self.normalizedHost(ofURL: primary)
+                            if let fatal = self.takeFatalTLSError(forPrimaryHost: primaryHost) {
+                                self.stopConnecting(fatal)
+                                return
+                            }
+                            self.connectionLost(reason: primaryError ?? anyError)
+                        }
                     }
                 }
             }
@@ -767,7 +855,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
                     self.stopConnecting("Not signed in to Studio")
                     self.signInRequest = request
                 case .denied(let message): self.stopConnecting(message)
-                case .unreachable: self.connectionLost()
+                case .unreachable(let message): self.connectionLost(reason: message)
                 }
             }
         }
@@ -779,11 +867,12 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         var request = URLRequest(url: url)
         request.timeoutInterval = 8
         applyAuthHeader(&request)
-        urlSession.dataTask(with: request) { [weak self] data, response, _ in
+        urlSession.dataTask(with: request) { [weak self] data, response, error in
             let reply = data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+            let status = (response as? HTTPURLResponse)?.statusCode
             DispatchQueue.main.async {
                 guard let self, self.connectionAttempt == attempt else { return }
-                switch (response as? HTTPURLResponse)?.statusCode {
+                switch status {
                 case 200:
                     self.activeBase = base
                     self.studioReady = true
@@ -795,7 +884,11 @@ final class OrbitSyncManager: NSObject, ObservableObject {
                     }
                 case 404: // Studio from before projects: stay with the scan from the QR code
                     self.checkScanThenOpenSocket(base: base, attempt: attempt)
-                default: self.connectionLost()
+                case 401, 403:
+                    self.connectionLost(reason: "Studio refused session (HTTP \(status ?? 401))")
+                default:
+                    let reason = error?.localizedDescription ?? status.map { "Studio returned HTTP \($0)" }
+                    self.connectionLost(reason: reason)
                 }
             }
         }.resume()
@@ -878,13 +971,18 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         var request = URLRequest(url: url)
         request.timeoutInterval = 8
         applyAuthHeader(&request)
-        urlSession.dataTask(with: request) { [weak self] _, response, _ in
+        urlSession.dataTask(with: request) { [weak self] _, response, error in
+            let status = (response as? HTTPURLResponse)?.statusCode
             DispatchQueue.main.async {
                 guard let self, self.connectionAttempt == attempt else { return }
-                switch (response as? HTTPURLResponse)?.statusCode {
+                switch status {
                 case 200: self.openSocket(base: base, session: session)
                 case 404: self.waitForProject(base: base, attempt: attempt)
-                default: self.connectionLost()
+                case 401, 403:
+                    self.connectionLost(reason: "Studio refused session (HTTP \(status ?? 401))")
+                default:
+                    let reason = error?.localizedDescription ?? status.map { "Studio returned HTTP \($0)" }
+                    self.connectionLost(reason: reason)
                 }
             }
         }.resume()
@@ -1424,7 +1522,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     }
 
     static func normalizedPin(_ raw: String) -> String {
-        raw.lowercased().filter { ("0"..."9").contains($0) || ("a"..."f").contains($0) }
+        ConnectionValidation.normalizeHexPin(raw)
     }
 
     private static func leafCertificateDetails(trust: SecTrust) -> (sha256: String, keySHA256: String, commonName: String)? {
@@ -1470,59 +1568,74 @@ extension OrbitSyncManager: URLSessionWebSocketDelegate {
         }
 
         let host = challenge.protectionSpace.host
+        let normalizedHost = Self.normalizedHost(host)
         let leafDetails = Self.leafCertificateDetails(trust: trust)
 
         // 1. Explicit SHA-256 pin check (thread-safe read)
-        let expectedPin = Self.normalizedPin(pinnedCertSHA256)
-        if !expectedPin.isEmpty {
+        switch ConnectionValidation.validateCertPin(pinnedCertSHA256) {
+        case .invalid(let hexCount):
+            let msg = "Invalid TLS pin (\(hexCount)/64 hex chars). Clear Advanced → TLS Certificate Pin (API tokens go in API Token)."
+            recordFatalTLSError(host: normalizedHost, message: msg)
+            DispatchQueue.main.async {
+                self.statusMessage = msg
+            }
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        case .valid(let expectedPin):
             if let actual = leafDetails, actual.sha256 == expectedPin {
-                recordSeenKey(actual.keySHA256, host: host)
+                recordSeenKey(actual.keySHA256, host: normalizedHost)
                 completionHandler(.useCredential, URLCredential(trust: trust))
             } else {
+                let msg = "TLS certificate pin mismatch for \(host). Clear Advanced → TLS Certificate Pin or re-scan Studio's QR code."
+                recordFatalTLSError(host: normalizedHost, message: msg)
                 DispatchQueue.main.async {
-                    self.statusMessage = "TLS pin mismatch — connection rejected"
+                    self.statusMessage = msg
                 }
                 completionHandler(.cancelAuthenticationChallenge, nil)
             }
             return
+        case .empty:
+            break
         }
 
         // 2. Standard system CA evaluation (e.g., Let's Encrypt or user-installed local CA)
         var evalError: CFError?
         if SecTrustEvaluateWithError(trust, &evalError) {
-            if let key = leafDetails?.keySHA256 { recordSeenKey(key, host: host) }
+            if let key = leafDetails?.keySHA256 { recordSeenKey(key, host: normalizedHost) }
             completionHandler(.useCredential, URLCredential(trust: trust))
             return
         }
 
         // 3. Self-signed certificate on verified local LAN / mDNS host: require explicit TOFU approval
         guard Self.isLocalLANHost(host), let details = leafDetails else {
+            let msg = ConnectionValidation.untrustedHostMessage(for: host)
+            recordFatalTLSError(host: normalizedHost, message: msg)
             DispatchQueue.main.async {
-                self.statusMessage = "Untrusted certificate rejected (\(host))"
+                self.statusMessage = msg
             }
             completionHandler(.cancelAuthenticationChallenge, nil)
             return
         }
 
-        if isApproved(host: host, certSHA256: details.sha256, keySHA256: details.keySHA256) {
-            recordSeenKey(details.keySHA256, host: host)
+        if isApproved(host: normalizedHost, certSHA256: details.sha256, keySHA256: details.keySHA256) {
+            recordSeenKey(details.keySHA256, host: normalizedHost)
             completionHandler(.useCredential, URLCredential(trust: trust))
             return
         }
         lock.lock()
-        let mayPrompt = host.lowercased() == promptHost
+        let mayPrompt = normalizedHost == promptHost
         lock.unlock()
         guard mayPrompt else {
             completionHandler(.cancelAuthenticationChallenge, nil)
             return
         }
-        let existingPin = lookupTrustedFingerprint(forHost: host)
+        let existingPin = lookupTrustedFingerprint(forHost: normalizedHost)
 
         // Not yet trusted or fingerprint changed — cancel this request and prompt the user
         DispatchQueue.main.async {
-            if self.pendingCertTrust?.host != host || self.pendingCertTrust?.sha256 != details.sha256 {
+            if self.pendingCertTrust?.host != normalizedHost || self.pendingCertTrust?.sha256 != details.sha256 {
                 self.pendingCertTrust = PendingCertificateTrust(
-                    host: host,
+                    host: normalizedHost,
                     sha256: details.sha256,
                     publicKeySHA256: details.keySHA256,
                     commonName: details.commonName,
@@ -1530,8 +1643,8 @@ extension OrbitSyncManager: URLSessionWebSocketDelegate {
                 )
             }
             self.statusMessage = existingPin != nil
-                ? "WARNING: TLS certificate changed for \(host)"
-                : "Verify TLS certificate for \(host)"
+                ? "WARNING: TLS certificate changed for \(normalizedHost)"
+                : "Verify TLS certificate for \(normalizedHost)"
         }
         completionHandler(.cancelAuthenticationChallenge, nil)
     }

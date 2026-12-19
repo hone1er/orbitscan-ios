@@ -126,12 +126,20 @@ struct ProjectsView: View {
     }
 
     private var notConnectedMessage: some View {
-        ContentUnavailableView {
-            Label(sync.wantsConnection ? "Looking for Studio…" : "Connect to your Mac", systemImage: "desktopcomputer")
+        let hasFailure = !sync.wantsConnection && !sync.statusMessage.isEmpty && sync.statusMessage != "Disconnected"
+        let targetURL = link.hubURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        return ContentUnavailableView {
+            Label(
+                sync.wantsConnection ? "Looking for Studio…" : (hasFailure ? "Could Not Connect" : "Connect to your Mac"),
+                systemImage: hasFailure ? "exclamationmark.triangle" : "desktopcomputer"
+            )
         } description: {
-            Text(sync.wantsConnection
+            Text((sync.wantsConnection || hasFailure)
                  ? sync.statusMessage
                  : "OrbitScan Studio on your Mac builds the 3D models. Connect once, then do everything from here.")
+            if (sync.wantsConnection || hasFailure) && !targetURL.isEmpty {
+                Text("Target: \(targetURL)").font(.caption.monospaced())
+            }
             Text("Tip: Plugging in USB-C to your Mac also connects automatically if Wi-Fi is slow or isolated.")
             if canShootOffline { Text(offlineNote) }
         } actions: {
@@ -139,6 +147,8 @@ struct ProjectsView: View {
             Button("Scan Studio's QR Code") { link.openScanner() }.buttonStyle(.borderedProminent)
             if needsSignIn(sync) {
                 Button("Sign In with API Token") { link.openSignInOrConnection() }.buttonStyle(.bordered)
+            } else if hasFailure {
+                Button("Try Again") { link.connect() }.buttonStyle(.bordered)
             }
             Button("Connect Another Way") { link.openConnection() }
         }

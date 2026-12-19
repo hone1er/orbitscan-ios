@@ -121,19 +121,28 @@ final class StudioLink: ObservableObject {
 
     // MARK: - Connecting
 
+    /// True when manual fields contain edits that have not been applied by tapping Connect yet.
+    var hasPendingManualEdits: Bool {
+        !manualToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || ConnectionValidation.normalizeHubURLInput(hubURL) != sync.hubBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            || certPin.trimmingCharacters(in: .whitespacesAndNewlines) != sync.pinnedCertSHA256.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private func setAddress() {
-        sync.hubBaseURL = hubURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedURL = ConnectionValidation.normalizeHubURLInput(hubURL)
+        if hubURL != normalizedURL { hubURL = normalizedURL }
+        sync.hubBaseURL = normalizedURL
         sync.pinnedCertSHA256 = certPin.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Without `keepToken`, a typed token is kept or not as the user chose the last time.
     func connect(to url: String? = nil, keepToken: Bool? = nil) {
         if let url { hubURL = url }
+        setAddress()
         if !manualToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let keep = keepToken ?? defaults.bool(forKey: "orbitscan.staySignedIn")
             sync.stageManualToken(manualToken, forBaseURL: hubURL, keep: keep)
         }
-        setAddress()
         dismissSheet()
         sync.connectToHub()
     }

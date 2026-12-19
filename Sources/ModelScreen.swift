@@ -5,23 +5,35 @@ import SwiftUI
 /// Turn the 3D model around, compare its versions, and measure between two points.
 struct ModelScreen: View {
     @ObservedObject var store: StudioStore
+    let initialRole: ViewerModel.Role?
 
-    @State private var kind: ModelFile.Kind?
+    @State private var selectedRole: ViewerModel.Role?
     @State private var mesh: STLMesh?
+    @State private var displayedModel: ViewerModel?
+    @State private var loadedProjectId: String?
+    @State private var isLoading = false
     @State private var problem: String?
     @State private var isMeasuring = false
     @State private var points: [SCNVector3] = []
     @State private var showSize = false
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
+    init(store: StudioStore, initialRole: ViewerModel.Role? = nil) {
+        self.store = store
+        self.initialRole = initialRole
+        _selectedRole = State(initialValue: initialRole)
+    }
+
     /// The phone lies on its side: height is scarce.
     private var isFlat: Bool { verticalSizeClass == .compact }
 
-    private var files: [ModelFile] { store.project?.files ?? [] }
-    private var file: ModelFile? {
-        files.first { $0.kind == kind } ?? store.project?.bestFile ?? files.first
+    private var files: [ViewerModel] { ViewerModel.list(project: store.project, cadJob: store.cadJob) }
+    private var file: ViewerModel? {
+        files.first { $0.role == selectedRole }
+            ?? ViewerModel.initialSelection(in: files, preferred: initialRole, project: store.project)
     }
-    private var loadKey: String { "\(file?.path ?? "")#\(store.project?.modelVersion ?? "")" }
+    private var hasAlignedCad: Bool { files.contains { $0.isCad && $0.toScanTransform != nil } }
+    private var loadKey: String { "\(store.project?.id ?? "")|\(file?.path ?? "")#\(file?.versionTag ?? "")" }
 
     private var distance: Double? {
         guard points.count == 2 else { return nil }
@@ -32,11 +44,39 @@ struct ModelScreen: View {
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            if let mesh {
-                ModelSceneView(mesh: mesh, isMeasuring: isMeasuring, points: $points)
-                    .ignoresSafeArea(edges: .bottom)
-                    .accessibilityLabel("3D model")
-                    .accessibilityHint("Drag to turn, pinch to zoom")
+            if let mesh, let displayedModel {
+                ModelSceneView(
+                    mesh: mesh,
+                    meshIdentity: "\(displayedModel.path)#\(displayedModel.versionTag)",
+                    modelTransform: displayedModel.toScanTransform,
+                    isCad: displayedModel.isCad,
+                    hasAlignedCad: hasAlignedCad,
+                    projectId: loadedProjectId ?? "",
+                    isMeasuring: isMeasuring,
+                    points: $points
+                )
+                .ignoresSafeArea(edges: .bottom)
+                .accessibilityLabel("3D model")
+                .accessibilityHint("Drag to turn, pinch to zoom")
+
+                if isLoading {
+                    ProgressView("Loading…")
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(.ultraThinMaterial, in: Capsule())
+                } else if let problem {
+                    VStack(spacing: 8) {
+                        Text(problem)
+                            .font(.footnote)
+                            .multilineTextAlignment(.center)
+                        Button("Try Again") { Task { await load() } }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                    }
+                    .padding(14)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .padding()
+                }
             } else if let problem {
                 ContentUnavailableView {
                     Label("The model could not be shown", systemImage: "cube.transparent")
@@ -70,6 +110,7 @@ struct ModelScreen: View {
             }
         }
         .onChange(of: isMeasuring) { points = [] }
+        .task { if store.cadJob == nil { await store.loadCad() } }
         .task(id: loadKey) { await load() }
         .sheet(isPresented: $showSize) {
             if let model = store.project?.model { SizeSheet(store: store, model: model, measured: distance) }
@@ -77,14 +118,14 @@ struct ModelScreen: View {
     }
 
     private var versionPicker: some View {
-        Picker("Version", selection: Binding(get: { file?.kind }, set: { kind = $0 })) {
-            ForEach(files) { Text($0.title).tag(Optional($0.kind)) }
+        Picker("Version", selection: Binding(get: { file?.role }, set: { selectedRole = $0 })) {
+            ForEach(files) { Text($0.title).tag(Optional($0.role)) }
         }
         .pickerStyle(.segmented)
     }
 
     private var footer: some View {
-        let layout = isFlat ? AnyLayout(HStackLayout(spacing: 16)) : AnyLayout(VStackLayout(spacing: 8))
+        let layout = isFlat ? AnyLayout(HStackLayout(spacing: 16)) : AnyLayout(VStackLayout(spacing: 6))
         return layout {
             if isMeasuring {
                 if let distance {
@@ -102,8 +143,13 @@ struct ModelScreen: View {
                         if !points.isEmpty { clearButton }
                     }
                 }
-            } else if let size = hasRealSize ? meshSize : nil {
+            } else if let size = (hasRealSize || displayedModel?.isCad == true) ? meshSize : nil {
                 Text(size).monospacedDigit()
+                if displayedModel?.role == .cadDraft {
+                    Text("CAD draft · not promoted")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             } else if mesh != nil {
                 Text("Real size not set yet").foregroundStyle(.orange)
             }
@@ -131,23 +177,41 @@ struct ModelScreen: View {
     private func load() async {
         guard let file else {
             problem = "There is no 3D model in this project yet."
+            isLoading = false
             return
         }
-        mesh = nil
+        if store.project?.id != loadedProjectId {
+            mesh = nil
+            displayedModel = nil
+        }
+        isLoading = true
         problem = nil
         points = []
         do {
             let loaded = try await store.mesh(file.path)
-            if !Task.isCancelled { mesh = loaded }
+            if !Task.isCancelled {
+                mesh = loaded
+                displayedModel = file
+                loadedProjectId = store.project?.id
+                isLoading = false
+            }
         } catch {
             // Switching versions cancels the download of the one before.
-            if !Task.isCancelled { problem = error.localizedDescription }
+            if !Task.isCancelled {
+                problem = error.localizedDescription
+                isLoading = false
+            }
         }
     }
 }
 
 private struct ModelSceneView: UIViewRepresentable {
     let mesh: STLMesh
+    let meshIdentity: String
+    let modelTransform: AlignmentMatrix?
+    let isCad: Bool
+    let hasAlignedCad: Bool
+    let projectId: String
     let isMeasuring: Bool
     @Binding var points: [SCNVector3]
 
@@ -167,17 +231,36 @@ private struct ModelSceneView: UIViewRepresentable {
         view.antialiasingMode = .multisampling4X
         view.allowsCameraControl = true
         view.autoenablesDefaultLighting = true
-        view.scene = context.coordinator.scene(for: mesh)
+        view.scene = context.coordinator.makeScene()
         view.pointOfView = context.coordinator.camera
         view.defaultCameraController.interactionMode = .orbitTurntable
         view.defaultCameraController.worldUp = SCNVector3(0, 0, 1)
-        view.defaultCameraController.target = SCNVector3(mesh.center.x, mesh.center.y, mesh.center.z)
         view.addGestureRecognizer(UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped)))
+        context.coordinator.parent = self
+        context.coordinator.apply(
+            mesh: mesh,
+            meshIdentity: meshIdentity,
+            modelTransform: modelTransform,
+            isCad: isCad,
+            hasAlignedCad: hasAlignedCad,
+            projectId: projectId,
+            to: view
+        )
+        context.coordinator.showPoints(points, size: mesh.radius)
         return view
     }
 
     func updateUIView(_ view: SCNView, context: Context) {
         context.coordinator.parent = self
+        context.coordinator.apply(
+            mesh: mesh,
+            meshIdentity: meshIdentity,
+            modelTransform: modelTransform,
+            isCad: isCad,
+            hasAlignedCad: hasAlignedCad,
+            projectId: projectId,
+            to: view
+        )
         context.coordinator.showPoints(points, size: mesh.radius)
     }
 
@@ -186,13 +269,65 @@ private struct ModelSceneView: UIViewRepresentable {
         let camera = SCNNode()
         private let model = SCNNode()
         private let marks = SCNNode()
+        private var lastMeshIdentity: String?
+        private var lastProjectId: String?
+        private var lastHasAlignedCad = false
+        private var hasFramedCamera = false
+        private var projectOriginOffset = SIMD3<Float>(repeating: 0)
 
         /// The scene keeps Studio's coordinates, in millimetres with Z up, so distances need no conversion.
-        func scene(for mesh: STLMesh) -> SCNScene {
+        func makeScene() -> SCNScene {
             let scene = SCNScene()
+            scene.rootNode.addChildNode(model)
+            scene.rootNode.addChildNode(marks)
+            camera.camera = SCNCamera()
+            camera.camera?.fieldOfView = 40
+            camera.camera?.automaticallyAdjustsZRange = true
+            scene.rootNode.addChildNode(camera)
+            return scene
+        }
+
+        func apply(
+            mesh: STLMesh,
+            meshIdentity: String,
+            modelTransform: AlignmentMatrix?,
+            isCad: Bool,
+            hasAlignedCad: Bool,
+            projectId: String,
+            to view: SCNView
+        ) {
+            let projectChanged = projectId != lastProjectId
+            let needsGeometry = meshIdentity != lastMeshIdentity || projectChanged || hasAlignedCad != lastHasAlignedCad
+            guard needsGeometry else { return }
+
+            let isNewProject = projectChanged || !hasFramedCamera
+            let rawTransform = (hasAlignedCad && isCad ? modelTransform?.simd : nil) ?? matrix_identity_float4x4
+
+            let finalTransform: simd_float4x4
+            if hasAlignedCad {
+                if isNewProject || hasAlignedCad != lastHasAlignedCad {
+                    let center4 = rawTransform * SIMD4(mesh.center.x, mesh.center.y, mesh.center.z, 1)
+                    var minZ = Float.greatestFiniteMagnitude
+                    for x in [mesh.low.x, mesh.high.x] {
+                        for y in [mesh.low.y, mesh.high.y] {
+                            for z in [mesh.low.z, mesh.high.z] {
+                                let p = rawTransform * SIMD4(x, y, z, 1)
+                                minZ = min(minZ, p.z)
+                            }
+                        }
+                    }
+                    projectOriginOffset = SIMD3(-center4.x, -center4.y, -minZ)
+                }
+                finalTransform = Self.translation(projectOriginOffset) * rawTransform
+            } else {
+                finalTransform = Self.translation(SIMD3(-mesh.center.x, -mesh.center.y, -mesh.low.z))
+            }
+
             let count = mesh.corners.count
             let material = SCNMaterial()
-            material.diffuse.contents = UIColor(white: 0.78, alpha: 1)
+            material.diffuse.contents = isCad
+                ? UIColor(red: 0.74, green: 0.84, blue: 0.94, alpha: 1)
+                : UIColor(white: 0.78, alpha: 1)
             material.lightingModel = .blinn
             material.specular.contents = UIColor(white: 0.25, alpha: 1)
             material.isDoubleSided = true
@@ -201,19 +336,36 @@ private struct ModelSceneView: UIViewRepresentable {
                 elements: [SCNGeometryElement(indices: (0..<Int32(count)).map { $0 }, primitiveType: .triangles)]
             )
             geometry.materials = [material]
-            model.geometry = geometry
-            scene.rootNode.addChildNode(model)
-            scene.rootNode.addChildNode(marks)
 
-            camera.camera = SCNCamera()
-            camera.camera?.fieldOfView = 40
-            camera.camera?.automaticallyAdjustsZRange = true
-            let distance = mesh.radius * 3.1
-            let direction = simd_normalize(SIMD3<Float>(0.55, -1, 0.5))
-            camera.simdPosition = mesh.center + direction * distance
-            camera.simdLook(at: mesh.center, up: SIMD3(0, 0, 1), localFront: SIMD3(0, 0, -1))
-            scene.rootNode.addChildNode(camera)
-            return scene
+            SCNTransaction.begin()
+            SCNTransaction.disableActions = true
+            model.geometry = geometry
+            model.simdTransform = finalTransform
+            SCNTransaction.commit()
+
+            if isNewProject {
+                let c4 = finalTransform * SIMD4(mesh.center.x, mesh.center.y, mesh.center.z, 1)
+                let worldCenter = SIMD3(c4.x, c4.y, c4.z)
+                let distance = mesh.radius * 3.1
+                let direction = simd_normalize(SIMD3<Float>(0.55, -1, 0.5))
+                camera.simdPosition = worldCenter + direction * distance
+                camera.simdLook(at: worldCenter, up: SIMD3(0, 0, 1), localFront: SIMD3(0, 0, -1))
+                view.defaultCameraController.target = SCNVector3(worldCenter.x, worldCenter.y, worldCenter.z)
+                hasFramedCamera = true
+            }
+
+            lastMeshIdentity = meshIdentity
+            lastProjectId = projectId
+            lastHasAlignedCad = hasAlignedCad
+        }
+
+        private static func translation(_ offset: SIMD3<Float>) -> simd_float4x4 {
+            simd_float4x4(columns: (
+                SIMD4(1, 0, 0, 0),
+                SIMD4(0, 1, 0, 0),
+                SIMD4(0, 0, 1, 0),
+                SIMD4(offset.x, offset.y, offset.z, 1)
+            ))
         }
 
         private static func source(_ values: [SIMD3<Float>], _ semantic: SCNGeometrySource.Semantic) -> SCNGeometrySource {

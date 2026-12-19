@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import Foundation
+import simd
 
 /// Reads Studio's replies without ever failing on a missing, null or unexpected value.
 struct JSON {
@@ -233,6 +234,12 @@ struct ProjectDetail: Equatable {
     let bestSize: PartSize?
     /// The CAD rebuild that fits the scan as it is now. Resizing or building again makes an earlier one useless.
     let acceptedCadJobId: String?
+    /// Latest CAD STL path for 3D preview (promoted or unpromoted draft). Does not affect `files` or `bestFile`.
+    let cadPreviewPath: String?
+    let cadPreviewJobId: String?
+    let cadPreviewRevision: Int
+    /// Rigid CAD-to-Scan transform reported on `cad_rebuild.deviation`, if present and valid.
+    let cadToScanTransform: AlignmentMatrix?
     /// Its editable file. It stays when a later attempt fails.
     let stepPath: String?
     /// Changes whenever a model file may have changed, so a stale one is never shown or shared.
@@ -274,11 +281,22 @@ struct ProjectDetail: Equatable {
         self.files = files
         bestSize = PartSize(handoff["dimensions_mm"]) ?? model?.size
         let rebuild = json["cad_rebuild"]
-        acceptedCadJobId = rebuild["promoted"].bool ? rebuild["job_id"].string : nil
+        let isPromotedRebuild = rebuild["promoted"].bool
+        acceptedCadJobId = isPromotedRebuild ? rebuild["job_id"].string : nil
+        if isPromotedRebuild {
+            cadPreviewPath = base + "rebuilt_cad_mm.stl"
+        } else if let rawUrl = rebuild["stl_url"].string, rawUrl.hasPrefix("/api/") {
+            cadPreviewPath = rawUrl
+        } else {
+            cadPreviewPath = nil
+        }
+        cadPreviewJobId = rebuild["job_id"].string
+        cadPreviewRevision = rebuild["revision_count"].int ?? 0
+        cadToScanTransform = AlignmentMatrix(rebuild["deviation"]["cad_to_scan_transform"])
         // A list of names, or names with paths when an outside agent made it.
         let copied = rebuild["promoted_files"]
         let hasStep = copied["rebuilt_cad_mm.step"].exists || copied.array.contains { $0.string == "rebuilt_cad_mm.step" }
-        stepPath = rebuild["promoted"].bool && hasStep ? base + "rebuilt_cad_mm.step" : nil
+        stepPath = isPromotedRebuild && hasStep ? base + "rebuilt_cad_mm.step" : nil
 
         let parts = ["metrology", "cad_cleanup", "dual_pass_stitch", "cad_rebuild"].map { key -> String in
             guard let raw = json[key].raw as? [String: Any],
@@ -292,8 +310,10 @@ struct ProjectDetail: Equatable {
     static func == (a: ProjectDetail, b: ProjectDetail) -> Bool {
         a.id == b.id && a.name == b.name && a.photos == b.photos && a.build == b.build && a.model == b.model
             && a.coverage == b.coverage && a.files == b.files && a.bestFile == b.bestFile
-            && a.acceptedCadJobId == b.acceptedCadJobId && a.stepPath == b.stepPath && a.modelVersion == b.modelVersion
-            && a.matPreset == b.matPreset && a.lastCadContext == b.lastCadContext
+            && a.acceptedCadJobId == b.acceptedCadJobId && a.cadPreviewPath == b.cadPreviewPath
+            && a.cadPreviewJobId == b.cadPreviewJobId && a.cadPreviewRevision == b.cadPreviewRevision
+            && a.cadToScanTransform == b.cadToScanTransform && a.stepPath == b.stepPath
+            && a.modelVersion == b.modelVersion && a.matPreset == b.matPreset && a.lastCadContext == b.lastCadContext
     }
 
     private static func stableHash(_ data: Data) -> String {
@@ -509,6 +529,7 @@ struct CadPlan: Equatable {
 /// Optional structured hints sent with a CAD rebuild so the AI keeps critical features and tolerances.
 struct CadContext: Equatable {
     static let maxMeasurements = 12
+    static let maxFeatureLength = 80
     static let maxPartFunctionLength = 400
     static let minMeasurementMm = 0.1
     static let maxMeasurementMm = 5000.0
@@ -562,6 +583,11 @@ struct CadContext: Equatable {
     struct CriticalMeasurement: Equatable {
         let feature: String
         let mm: Double
+
+        init(feature: String, mm: Double) {
+            self.feature = CadContext.normalizedFeature(feature)
+            self.mm = mm
+        }
     }
 
     /// Editable form row for one caliper measurement. Blank rows are dropped; half-filled rows block submit.
@@ -590,8 +616,9 @@ struct CadContext: Equatable {
         }
 
         var resolved: CriticalMeasurement? {
-            guard !isBlank, !trimmedFeature.isEmpty, let mm = parsedMm else { return nil }
-            return CriticalMeasurement(feature: trimmedFeature, mm: mm)
+            let clamped = CadContext.normalizedFeature(trimmedFeature)
+            guard !isBlank, !clamped.isEmpty, let mm = parsedMm else { return nil }
+            return CriticalMeasurement(feature: clamped, mm: mm)
         }
     }
 
@@ -617,12 +644,20 @@ struct CadContext: Equatable {
         rebuildGoal = json["rebuild_goal"].string.flatMap(RebuildGoal.init(rawValue:)) ?? .exactReplica
         featureFlags = Set(json["feature_flags"].array.compactMap { $0.string.flatMap(FeatureFlag.init(rawValue:)) })
         criticalMeasurements = Array(json["critical_measurements"].array.compactMap { item -> CriticalMeasurement? in
-            guard let feature = item["feature"].string,
+            guard let rawFeature = item["feature"].string,
                   let mm = item["mm"].finiteNumber,
                   (Self.minMeasurementMm...Self.maxMeasurementMm).contains(mm) else { return nil }
+            let feature = Self.normalizedFeature(rawFeature)
+            guard !feature.isEmpty else { return nil }
             return CriticalMeasurement(feature: feature, mm: mm)
         }.prefix(Self.maxMeasurements))
         partFunction = Self.normalizedPartFunction(json["part_function"].string ?? "")
+    }
+
+    static func normalizedFeature(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > maxFeatureLength else { return trimmed }
+        return String(trimmed.prefix(maxFeatureLength)).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func normalizedPartFunction(_ raw: String) -> String {
@@ -673,7 +708,7 @@ struct CadContext: Equatable {
         guard !isDefault else { return nil }
         let orderedFlags = FeatureFlag.allCases.filter { featureFlags.contains($0) }.map(\.rawValue)
         let measurements: [[String: Any]] = Array(criticalMeasurements.prefix(Self.maxMeasurements)).compactMap { item in
-            let name = item.feature.trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = Self.normalizedFeature(item.feature)
             guard !name.isEmpty,
                   item.mm.isFinite,
                   (Self.minMeasurementMm...Self.maxMeasurementMm).contains(item.mm) else { return nil }
@@ -724,6 +759,171 @@ enum CadFaceStatus: Equatable {
     }
 }
 
+/// Validated proper rigid 4×4 transform (row-major `[R | t; 0 | 1]`) mapping CAD coordinates into Scan coordinates.
+struct AlignmentMatrix: Equatable, Hashable {
+    let r0: SIMD4<Float>
+    let r1: SIMD4<Float>
+    let r2: SIMD4<Float>
+    let r3: SIMD4<Float>
+
+    init(r0: SIMD4<Float>, r1: SIMD4<Float>, r2: SIMD4<Float>, r3: SIMD4<Float> = SIMD4(0, 0, 0, 1)) {
+        self.r0 = r0
+        self.r1 = r1
+        self.r2 = r2
+        self.r3 = r3
+    }
+
+    init?(_ json: JSON) {
+        let rows = json.array
+        guard rows.count == 4 else { return nil }
+        var m: [[Double]] = []
+        m.reserveCapacity(4)
+        for row in rows {
+            let cols = row.array
+            guard cols.count == 4 else { return nil }
+            var vals: [Double] = []
+            vals.reserveCapacity(4)
+            for cell in cols {
+                guard let v = cell.finiteNumber else { return nil }
+                vals.append(v)
+            }
+            m.append(vals)
+        }
+        guard abs(m[3][0]) <= 1e-3, abs(m[3][1]) <= 1e-3, abs(m[3][2]) <= 1e-3, abs(m[3][3] - 1.0) <= 1e-3 else {
+            return nil
+        }
+        for i in 0..<3 {
+            for j in 0..<3 {
+                let dot = m[0][i] * m[0][j] + m[1][i] * m[1][j] + m[2][i] * m[2][j]
+                let expected = i == j ? 1.0 : 0.0
+                if abs(dot - expected) >= 1e-2 { return nil }
+            }
+        }
+        let det =
+            m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+        guard abs(det - 1.0) < 1e-2 else { return nil }
+
+        let row4 = { (r: [Double]) in SIMD4<Float>(Float(r[0]), Float(r[1]), Float(r[2]), Float(r[3])) }
+        self.init(r0: row4(m[0]), r1: row4(m[1]), r2: row4(m[2]), r3: SIMD4(0, 0, 0, 1))
+    }
+
+    /// Column-major matrix for SceneKit/simd so `simd * SIMD4(p, 1)` computes `R * p + t`.
+    var simd: simd_float4x4 {
+        simd_float4x4(columns: (
+            SIMD4(r0.x, r1.x, r2.x, r3.x),
+            SIMD4(r0.y, r1.y, r2.y, r3.y),
+            SIMD4(r0.z, r1.z, r2.z, r3.z),
+            SIMD4(r0.w, r1.w, r2.w, r3.w)
+        ))
+    }
+
+    var inverse: AlignmentMatrix {
+        let rt0 = SIMD3(r0.x, r1.x, r2.x)
+        let rt1 = SIMD3(r0.y, r1.y, r2.y)
+        let rt2 = SIMD3(r0.z, r1.z, r2.z)
+        let t = SIMD3(r0.w, r1.w, r2.w)
+        return AlignmentMatrix(
+            r0: SIMD4(rt0.x, rt0.y, rt0.z, -simd_dot(rt0, t)),
+            r1: SIMD4(rt1.x, rt1.y, rt1.z, -simd_dot(rt1, t)),
+            r2: SIMD4(rt2.x, rt2.y, rt2.z, -simd_dot(rt2, t))
+        )
+    }
+
+    func apply(_ p: SIMD3<Float>) -> SIMD3<Float> {
+        let out = simd * SIMD4(p.x, p.y, p.z, 1)
+        return SIMD3(out.x, out.y, out.z)
+    }
+}
+
+/// One model selectable inside the mobile 3D viewer, including promoted or draft CAD builds.
+struct ViewerModel: Identifiable, Equatable, Hashable {
+    enum Role: String, Equatable, Hashable {
+        case scan, stitched, cleaned, edited, cad, cadDraft
+
+        init(_ kind: ModelFile.Kind) {
+            switch kind {
+            case .scan: self = .scan
+            case .stitched: self = .stitched
+            case .cleaned: self = .cleaned
+            case .edited: self = .edited
+            case .cad: self = .cad
+            }
+        }
+    }
+
+    let role: Role
+    let title: String
+    let path: String
+    let versionTag: String
+    let toScanTransform: AlignmentMatrix?
+
+    var id: String { role.rawValue }
+    var isCad: Bool { role == .cad || role == .cadDraft }
+
+    static func list(project: ProjectDetail?, cadJob: CadJob?) -> [ViewerModel] {
+        var items: [ViewerModel] = (project?.files ?? []).map { file in
+            let role = Role(file.kind)
+            let tf: AlignmentMatrix?
+            if file.kind == .cad {
+                tf = (cadJob?.id == project?.acceptedCadJobId ? cadJob?.cadToScanTransform : nil)
+                    ?? project?.cadToScanTransform
+            } else {
+                tf = nil
+            }
+            return ViewerModel(
+                role: role,
+                title: file.title,
+                path: file.path,
+                versionTag: project?.modelVersion ?? "",
+                toScanTransform: tf
+            )
+        }
+
+        let hasPromotedCad = items.contains { $0.role == .cad }
+        if let cadJob,
+           cadJob.scanId == project?.id,
+           !cadJob.isActive,
+           cadJob.status != .waitingForAgent,
+           !cadJob.isUsable(in: project),
+           let stlPath = cadJob.cadStlPath {
+            items.append(ViewerModel(
+                role: .cadDraft,
+                title: hasPromotedCad ? "Draft" : "CAD",
+                path: stlPath,
+                versionTag: cadJob.modelCacheTag,
+                toScanTransform: cadJob.cadToScanTransform
+            ))
+        } else if !items.contains(where: \.isCad),
+                  let project,
+                  let previewPath = project.cadPreviewPath {
+            let tag = "\(project.cadPreviewJobId ?? "")#\(project.cadPreviewRevision)#\(project.modelVersion)"
+            items.append(ViewerModel(
+                role: .cadDraft,
+                title: "CAD",
+                path: previewPath,
+                versionTag: tag,
+                toScanTransform: project.cadToScanTransform
+            ))
+        }
+        return items
+    }
+
+    static func initialSelection(in items: [ViewerModel], preferred: Role?, project: ProjectDetail?) -> ViewerModel? {
+        if let preferred {
+            if let exact = items.first(where: { $0.role == preferred }) { return exact }
+            if preferred == .cad, let draft = items.first(where: { $0.role == .cadDraft }) { return draft }
+            if preferred == .cadDraft, let promoted = items.first(where: { $0.role == .cad }) { return promoted }
+        }
+        if let bestKind = project?.bestFile?.kind {
+            let bestRole = Role(bestKind)
+            if let best = items.first(where: { $0.role == bestRole }) { return best }
+        }
+        return items.first
+    }
+}
+
 /// One attempt at rebuilding the scan as an editable CAD model.
 struct CadJob: Identifiable, Equatable {
     enum Status: Equatable {
@@ -745,11 +945,14 @@ struct CadJob: Identifiable, Equatable {
     let grade: String?
     /// 95% of the surface is at most this far from the scan.
     let distanceMm: Double?
+    /// Rigid CAD-to-Scan alignment transform reported by Studio's deviation check, when available.
+    let cadToScanTransform: AlignmentMatrix?
     /// Per-face deviation in mm (`top`, `bottom`, `front`, `back`, `left`, `right`). Empty when absent or all nil.
     let perFaceMm: [CadFace: Double]
     let size: PartSize?
     let accepted: Bool
     let revision: Int
+    private let rebuiltStlUrl: String?
     let files: [(name: String, path: String)]
 
     init?(_ json: JSON) {
@@ -776,7 +979,8 @@ struct CadJob: Identifiable, Equatable {
         canReply = json["thread_id"].exists
         error = json["error"].string
         grade = json["deviation"]["grade"].string
-        distanceMm = json["deviation"]["p95_mm"].double
+        distanceMm = json["deviation"]["p95_mm"].finiteNumber
+        cadToScanTransform = AlignmentMatrix(json["deviation"]["cad_to_scan_transform"])
         let rawFaces = json["deviation"]["per_face_mm"]
         var decodedFaces: [CadFace: Double] = [:]
         if rawFaces.raw is [String: Any] {
@@ -790,6 +994,7 @@ struct CadJob: Identifiable, Equatable {
         size = PartSize(json["printability"]["extents_mm"])
         accepted = json["promoted"].bool
         revision = json["revision_count"].int ?? 0
+        rebuiltStlUrl = json["rebuilt_stl_url"].string
         files = json["artifacts"].array.compactMap { item in
             guard let name = item["name"].string, let path = item["url"].string else { return nil }
             return (name, path)
@@ -800,6 +1005,7 @@ struct CadJob: Identifiable, Equatable {
         a.id == b.id && a.status == b.status && a.stage == b.stage && a.progress == b.progress && a.seconds == b.seconds
             && a.activity == b.activity && a.log == b.log && a.question == b.question && a.accepted == b.accepted
             && a.revision == b.revision && a.grade == b.grade && a.distanceMm == b.distanceMm
+            && a.cadToScanTransform == b.cadToScanTransform && a.rebuiltStlUrl == b.rebuiltStlUrl
             && a.perFaceMm == b.perFaceMm && a.files.map(\.path) == b.files.map(\.path)
     }
 
@@ -841,6 +1047,14 @@ struct CadJob: Identifiable, Equatable {
     }
 
     func file(_ name: String) -> String? { files.first { $0.name == name }?.path }
+    var cadStlPath: String? {
+        file("rebuilt_cad_mm.stl") ?? rebuiltStlUrl ?? files.first { $0.name.lowercased().hasSuffix(".stl") }?.path
+    }
+    var cadStepPath: String? { file("rebuilt_cad_mm.step") ?? file("rebuilt_cad_mm.stp") }
+    var modelCacheTag: String { "\(id)#\(revision)#\(files.count)" }
+    func canViewIn3D(in project: ProjectDetail?) -> Bool {
+        isUsable(in: project) || (!isActive && status != .waitingForAgent && cadStlPath != nil)
+    }
     /// The picture that compares the CAD model with the scan.
     var picturePath: String? { file("cad_vs_scan_views.png") ?? file("rebuilt_cad_mm_views.png") }
 

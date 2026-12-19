@@ -167,8 +167,8 @@ private struct ModelSection: View {
             if project.build.status == .running {
                 running
             } else {
-                if project.model != nil {
-                    NavigationLink(value: Screen.model) { Label("View 3D Model", systemImage: "rotate.3d") }
+                if project.model != nil || project.cadPreviewPath != nil {
+                    NavigationLink(value: Screen.model(nil)) { Label("View 3D Model", systemImage: "rotate.3d") }
                 }
                 if project.build.status == .failed || project.build.status == .cancelled { stopped }
                 Picker("Quality", selection: $detail) {

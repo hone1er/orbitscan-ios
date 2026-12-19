@@ -525,12 +525,23 @@ struct CadView: View {
                 }
             }
         }
-        if job.isUsable(in: store.project) {
+        let isUsable = job.isUsable(in: store.project)
+        let canView3D = job.canViewIn3D(in: store.project)
+        let stepPath = isUsable ? (store.project?.stepPath ?? job.cadStepPath) : job.cadStepPath
+        if canView3D || stepPath != nil {
             Section {
-                NavigationLink(value: Screen.model) { Label("View 3D Model", systemImage: "rotate.3d") }
-                if let path = store.project?.stepPath {
-                    Button { share(path, "step") } label: { Label("Share Editable CAD (STEP)", systemImage: "square.and.arrow.up") }
+                if canView3D {
+                    NavigationLink(value: Screen.model(isUsable ? .cad : .cadDraft)) {
+                        Label("View CAD in 3D", systemImage: "rotate.3d")
+                    }
+                }
+                if let stepPath {
+                    Button { share(stepPath, "step") } label: { Label("Share Editable CAD (STEP)", systemImage: "square.and.arrow.up") }
                         .disabled(store.busy.contains(.share))
+                }
+            } footer: {
+                if canView3D && !isUsable {
+                    Text("This CAD model did not pass the automatic match check yet. You can inspect it in 3D and switch between CAD and Scan to compare.")
                 }
             }
         }

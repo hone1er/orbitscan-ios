@@ -15,7 +15,8 @@ struct OrbitScanCompanionApp: App {
 
 /// The screens behind the project list.
 enum Screen: Hashable {
-    case project, photos, model, cad, pipelines
+    case project, photos, cad, pipelines
+    case model(ViewerModel.Role?)
     case pipeline(String), run(String)
 }
 
@@ -135,7 +136,7 @@ struct RootView: View {
                             case .project:
                                 ProjectView(app: app, store: app.store, sync: app.sync, uploads: app.sync.uploads)
                             case .photos: PhotosView(store: app.store)
-                            case .model: ModelScreen(store: app.store)
+                            case .model(let initialRole): ModelScreen(store: app.store, initialRole: initialRole)
                             case .cad: CadView(store: app.store)
                             case .pipelines: PipelinesView(store: app.store)
                             case .pipeline(let id):

@@ -2,6 +2,7 @@
 // Checks how the app reads Studio's replies, decides the next step and reads 3D models.
 // Run: swiftc Sources/StudioModels.swift Sources/STLMesh.swift Tests/StudioModelsCheck/main.swift -o /tmp/check && /tmp/check
 import Foundation
+import simd
 
 var failures = 0
 func check(_ condition: Bool, _ what: String) {
@@ -309,6 +310,83 @@ for (name, data) in [
 ] {
     check((try? STLMesh(data: Data(data))) == nil, "\(name) is refused")
 }
+
+// MARK: CAD draft viewing, alignment matrices, and feature clamping
+let deg = -25.21 * Double.pi / 180.0
+let cosA = cos(deg), sinA = sin(deg)
+let validTfJSON = """
+[
+  [\(cosA), \(-sinA), 0, 3.25],
+  [\(sinA), \(cosA), 0, -4.5],
+  [0, 0, 1, 0.75],
+  [0, 0, 0, 1]
+]
+"""
+let mat = AlignmentMatrix(json(validTfJSON))
+check(mat != nil, "valid rigid Z-yaw alignment matrix parses")
+if let mat {
+    let pt = SIMD3<Float>(10.0, -6.0, 12.0)
+    let mapped = mat.apply(pt)
+    let roundTrip = mat.inverse.apply(mapped)
+    check(simd_distance(roundTrip, pt) < 1e-4, "alignment matrix inverse round-trips points")
+}
+for (label, badTf) in [
+    ("reflection", "[[-1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,1]]"),
+    ("scale", "[[2,0,0,0],[0,2,0,0],[0,0,2,0],[0,0,0,1]]"),
+    ("bad bottom row", "[[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,2]]"),
+    ("boolean cell", "[[true,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,1]]"),
+    ("string cell", "[[\"1\",0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,1]]"),
+    ("wrong shape", "[[1,0,0],[0,1,0],[0,0,1]]"),
+] {
+    check(AlignmentMatrix(json(badTf)) == nil, "alignment matrix rejects \(label)")
+}
+
+// CadJob draft STL/STEP paths, canViewIn3D, cache tag, transform, and finiteNumber on distanceMm
+let draftJob = job(
+    "failed",
+    #""promoted":false,"revision_count":2,"rebuilt_stl_url":"/api/cad-agent/jobs/cad_1/artifacts/rebuilt_cad_mm.stl","deviation":{"grade":"FAIL","p95_mm":true,"cad_to_scan_transform":\#(validTfJSON)},"artifacts":[{"name":"rebuilt_cad_mm.stl","url":"/api/job.stl"},{"name":"rebuilt_cad_mm.step","url":"/api/job.step"}]"#
+)
+check(draftJob.cadStlPath == "/api/job.stl", "unpromoted CAD job exposes STL path")
+check(draftJob.cadStepPath == "/api/job.step", "unpromoted CAD job exposes STEP path")
+check(draftJob.canViewIn3D(in: sized), "unpromoted failed CAD job with STL can be viewed in 3D")
+check(draftJob.distanceMm == nil, "distanceMm rejects JSON boolean true")
+check(draftJob.cadToScanTransform != nil, "CAD job decodes valid cad_to_scan_transform")
+check(draftJob.modelCacheTag == "cad_1#2#2", "CAD job cache tag tracks id, revision, and artifact count")
+check(!job("running", #""artifacts":[{"name":"rebuilt_cad_mm.stl","url":"/api/job.stl"}]"#).canViewIn3D(in: sized), "running CAD job is not opened as completed 3D preview")
+check(!job("failed").canViewIn3D(in: sized), "failed CAD job without STL cannot be viewed in 3D")
+
+// ProjectDetail keeps files/bestFile untouched for unpromoted rebuilds while exposing cadPreviewPath + transform
+let unpromotedProject = project(
+    extra: #""metrology":{"calibrated":true,\#(dims)},"cad_rebuild":{"promoted":false,"job_id":"cad_1","revision_count":1,"stl_url":"/api/cad-agent/jobs/cad_1/artifacts/rebuilt_cad_mm.stl","deviation":{"cad_to_scan_transform":\#(validTfJSON)}},"pipeline_handoff":{"best_stl":{"url":"/api/sessions/scan_1/artifacts/calibrated_part_mm.stl","source":"metrology"}}"#
+)
+check(unpromotedProject.files.map(\.kind) == [.scan], "unpromoted cad_rebuild does not enter ProjectDetail.files")
+check(unpromotedProject.bestFile?.kind == .scan, "unpromoted cad_rebuild does not replace ProjectDetail.bestFile")
+check(unpromotedProject.cadPreviewPath == "/api/cad-agent/jobs/cad_1/artifacts/rebuilt_cad_mm.stl", "unpromoted cad_rebuild exposes cadPreviewPath")
+check(unpromotedProject.cadToScanTransform != nil, "unpromoted cad_rebuild exposes cadToScanTransform")
+
+// ViewerModel list and selection
+let draftOnlyModels = ViewerModel.list(project: unpromotedProject, cadJob: draftJob)
+check(draftOnlyModels.map(\.role) == [.scan, .cadDraft], "unpromoted CAD appears alongside Scan")
+check(draftOnlyModels.first { $0.role == .cadDraft }?.title == "CAD", "solo unpromoted CAD is titled CAD")
+check(ViewerModel.initialSelection(in: draftOnlyModels, preferred: .cadDraft, project: unpromotedProject)?.role == .cadDraft, "opening from CadView selects draft CAD")
+check(ViewerModel.initialSelection(in: draftOnlyModels, preferred: nil, project: unpromotedProject)?.role == .scan, "opening from ProjectView defaults to bestFile")
+
+let fallbackModels = ViewerModel.list(project: unpromotedProject, cadJob: nil)
+check(fallbackModels.map(\.role) == [.scan, .cadDraft], "cadPreviewPath surfaces CAD when cadJob is nil")
+
+let acceptedWithDraftProject = project(
+    extra: #""metrology":{"calibrated":true,\#(dims)},"cad_rebuild":{"promoted":true,"job_id":"cad_0"},"pipeline_handoff":{"best_stl":{"url":"/api/sessions/scan_1/artifacts/rebuilt_cad_mm.stl","source":"cad_rebuild"}}"#
+)
+let bothCadModels = ViewerModel.list(project: acceptedWithDraftProject, cadJob: draftJob)
+check(bothCadModels.map(\.role) == [.scan, .cad, .cadDraft], "newer unpromoted draft sits next to promoted CAD")
+check(bothCadModels.first { $0.role == .cadDraft }?.title == "Draft", "unpromoted CAD beside promoted CAD is titled Draft")
+
+// CriticalMeasurement.feature clamped to 80 chars
+let longFeature = String(repeating: "x", count: 120)
+let clampedMeasurement = CadContext.CriticalMeasurement(feature: longFeature, mm: 12.0)
+check(clampedMeasurement.feature.count == CadContext.maxFeatureLength, "CriticalMeasurement.feature clamps to 80 chars")
+let clampedDraft = CadContext.MeasurementDraft(feature: longFeature, mmText: "12.0").resolved
+check(clampedDraft?.feature.count == CadContext.maxFeatureLength, "MeasurementDraft.resolved clamps feature to 80 chars")
 
 print(failures == 0 ? "All checks passed" : "\(failures) checks FAILED")
 exit(failures == 0 ? 0 : 1)

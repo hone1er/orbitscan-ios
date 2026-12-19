@@ -82,10 +82,44 @@ check(
     "64 hex chars with non-hex character rejected as .invalid"
 )
 
-// MARK: Untrusted host messages
-let bareHostMsg = ConnectionValidation.untrustedHostMessage(for: "rackmac")
+let qrPrefixedPin = "pin:\(validLowerHex)"
 check(
-    bareHostMsg.contains("rackmac.local") && bareHostMsg.contains("Wi-Fi IP"),
+    ConnectionValidation.validateCertPin(qrPrefixedPin) == .invalid(hexCount: 64),
+    "QR pin with stray non-hex prefix is rejected as .invalid"
+)
+
+let embeddedStrayCharPin = String(validLowerHex.prefix(32)) + "_" + String(validLowerHex.suffix(32))
+check(
+    ConnectionValidation.validateCertPin(embeddedStrayCharPin) == .invalid(hexCount: 64),
+    "QR pin with embedded non-hex character is rejected as .invalid"
+)
+
+// MARK: Host comparison for token-clearing defense-in-depth
+check(
+    !ConnectionValidation.isDifferentHost("https://studio-mac.local:8443", "https://STUDIO-MAC.local.:8443/"),
+    "same host with different casing or trailing dot is not treated as a different host"
+)
+check(
+    !ConnectionValidation.isDifferentHost("studio-mac.local:8443", "https://studio-mac.local:8443"),
+    "bare host and normalized https host match"
+)
+check(
+    ConnectionValidation.isDifferentHost("https://studio-mac.local:8443", "https://other-mac.local:8443"),
+    "switching to another mDNS host is detected as a different host"
+)
+check(
+    ConnectionValidation.isDifferentHost("https://172.16.0.10:8443", "https://172.16.0.11:8443"),
+    "switching to another LAN IP is detected as a different host"
+)
+check(
+    ConnectionValidation.isDifferentHost("", "https://studio-mac.local:8443"),
+    "empty prior host fails closed as a different host"
+)
+
+// MARK: Untrusted host messages
+let bareHostMsg = ConnectionValidation.untrustedHostMessage(for: "studio-mac")
+check(
+    bareHostMsg.contains("studio-mac.local") && bareHostMsg.contains("Wi-Fi IP"),
     "bare hostname message suggests .local and Wi-Fi IP"
 )
 

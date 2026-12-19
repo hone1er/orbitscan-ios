@@ -127,11 +127,12 @@ struct PairingPayload: Identifiable, Equatable {
             return .notOrbitScan
         }
 
-        // Validate optional certificate pin: if supplied, must be exact 64 hex chars (SHA-256)
+        // Validate optional certificate pin: if supplied, must be exact 64 hex chars (SHA-256) with no stray characters
         var validatedPin: String?
         if let rawPinStr = rawPin?.trimmingCharacters(in: .whitespacesAndNewlines), !rawPinStr.isEmpty {
-            let normalized = OrbitSyncManager.normalizedPin(rawPinStr)
-            guard normalized.count == 64 else { return .notOrbitScan }
+            guard case .valid(let normalized) = ConnectionValidation.validateCertPin(rawPinStr) else {
+                return .notOrbitScan
+            }
             validatedPin = normalized
         }
 
@@ -475,15 +476,11 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         fatalTLSError = (cleanHost, message)
     }
 
-    private func takeFatalTLSError(forPrimaryHost primaryHost: String?) -> String? {
+    private func takeFatalTLSError() -> String? {
         lock.lock()
         defer { lock.unlock() }
         defer { fatalTLSError = nil }
-        guard let fatalTLSError else { return nil }
-        if let primaryHost, fatalTLSError.host == Self.normalizedHost(primaryHost) {
-            return fatalTLSError.message
-        }
-        return fatalTLSError.message
+        return fatalTLSError?.message
     }
 
     // MARK: - Auth
@@ -598,6 +595,9 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         // Never store or send a token when Studio does not ask for one.
         guard needsAuth else {
             _ = takePendingToken(host: host, studio: studio)
+            if tokenStudio == studio {
+                (apiToken, tokenStudio, keepToken) = ("", "", false)
+            }
             completion(.ok)
             return
         }
@@ -831,8 +831,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
                         }
                         if remaining == 0 {
                             guard self.pendingCertTrust == nil else { return }
-                            let primaryHost = Self.normalizedHost(ofURL: primary)
-                            if let fatal = self.takeFatalTLSError(forPrimaryHost: primaryHost) {
+                            if let fatal = self.takeFatalTLSError() {
                                 self.stopConnecting(fatal)
                                 return
                             }

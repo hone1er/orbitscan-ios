@@ -46,6 +46,35 @@ enum ConnectionValidation {
         return "https://\(trimmed)"
     }
 
+    /// Normalized lowercase host extracted from a hub URL input (after adding `https://` when omitted), or `nil`.
+    static func normalizedHost(ofHubURL raw: String) -> String? {
+        let normalized = normalizeHubURLInput(raw)
+        guard !normalized.isEmpty,
+              let host = URLComponents(string: normalized)?.host,
+              !host.isEmpty else {
+            return nil
+        }
+        var clean = host
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if clean.hasPrefix("[") && clean.hasSuffix("]") {
+            clean = String(clean.dropFirst().dropLast())
+        }
+        while clean.hasSuffix(".") {
+            clean = String(clean.dropLast())
+        }
+        return clean.isEmpty ? nil : clean
+    }
+
+    /// True when two hub URL inputs point to different Studio hosts (fail-closed if either host cannot be parsed).
+    static func isDifferentHost(_ before: String, _ target: String) -> Bool {
+        if let beforeHost = normalizedHost(ofHubURL: before),
+           let targetHost = normalizedHost(ofHubURL: target) {
+            return beforeHost != targetHost
+        }
+        return normalizeHubURLInput(before).lowercased() != normalizeHubURLInput(target).lowercased()
+    }
+
     static func untrustedHostMessage(for host: String) -> String {
         var clean = host
             .trimmingCharacters(in: .whitespacesAndNewlines)

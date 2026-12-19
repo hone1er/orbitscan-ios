@@ -137,7 +137,13 @@ final class StudioLink: ObservableObject {
 
     /// Without `keepToken`, a typed token is kept or not as the user chose the last time.
     func connect(to url: String? = nil, keepToken: Bool? = nil) {
-        if let url { hubURL = url }
+        if let url {
+            // A token typed for another Studio must never be sent when switching hosts.
+            if ConnectionValidation.isDifferentHost(hubURL, url) {
+                manualToken = ""
+            }
+            hubURL = url
+        }
         setAddress()
         if !manualToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let keep = keepToken ?? defaults.bool(forKey: "orbitscan.staySignedIn")

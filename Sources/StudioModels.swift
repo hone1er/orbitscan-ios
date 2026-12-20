@@ -1161,7 +1161,7 @@ struct PreviewableFile: Identifiable, Equatable, Hashable {
 
     static func inlinePreviewPath(for rawPath: String) -> String {
         let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return trimmed }
+        guard trimmed.hasPrefix("/api/") else { return "" }
         let parts = trimmed.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
         let baseAndQuery = String(parts[0])
         let fragment = parts.count > 1 ? "#" + String(parts[1]) : ""

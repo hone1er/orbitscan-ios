@@ -412,6 +412,9 @@ check(PreviewableFile.inlinePreviewPath(for: "/api/a/file.png") == "/api/a/file.
 check(PreviewableFile.inlinePreviewPath(for: "/api/a/file.png?v=2") == "/api/a/file.png?v=2&inline=1", "inlinePreviewPath appends &inline=1 with existing query")
 check(PreviewableFile.inlinePreviewPath(for: "/api/a/file.png?inline=1") == "/api/a/file.png?inline=1", "inlinePreviewPath does not duplicate inline=1")
 check(PreviewableFile.inlinePreviewPath(for: "/api/a/file.png?v=2&inline=true#top") == "/api/a/file.png?v=2&inline=true#top", "inlinePreviewPath preserves inline=true and fragment")
+check(PreviewableFile.inlinePreviewPath(for: "//evil.com/x.png").isEmpty, "inlinePreviewPath rejects protocol-relative URLs")
+check(PreviewableFile.inlinePreviewPath(for: "https://evil.com/api/x.png").isEmpty, "inlinePreviewPath rejects external hosts")
+check(PreviewableFile.inlinePreviewPath(for: "/other/x.png").isEmpty, "inlinePreviewPath rejects non-/api/ paths")
 
 let previewJob = job(
     "completed",

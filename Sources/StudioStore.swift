@@ -570,7 +570,13 @@ final class StudioStore: ObservableObject {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Preview-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let target = folder.appendingPathComponent(PreviewableFile.safeName(name))
-        try FileManager.default.moveItem(at: downloaded, to: target)
+        do {
+            try FileManager.default.moveItem(at: downloaded, to: target)
+        } catch {
+            try? FileManager.default.removeItem(at: downloaded)
+            try? FileManager.default.removeItem(at: folder)
+            throw error
+        }
         return target
     }
 

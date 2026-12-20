@@ -48,6 +48,9 @@ struct PhotosView: View {
         }
         .navigationTitle("\(photos.count) Photo\(photos.count == 1 ? "" : "s")")
         .navigationBarTitleDisplayMode(.inline)
+        .studioCanvas()
+        .toolbarBackground(StudioTheme.bg2.opacity(0.95), for: .navigationBar)
+        .toolbarColorScheme(.dark, for: .navigationBar)
         .sheet(item: $shown) { PhotoSheet(store: store, photo: $0) }
     }
 }
@@ -81,6 +84,9 @@ private struct PhotoSheet: View {
             .padding()
             .navigationTitle("Photo")
             .navigationBarTitleDisplayMode(.inline)
+            .studioCanvas()
+            .toolbarBackground(StudioTheme.bg2.opacity(0.95), for: .navigationBar)
+            .toolbarColorScheme(.dark, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
                 ToolbarItem(placement: .bottomBar) {

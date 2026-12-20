@@ -357,7 +357,8 @@ final class StudioStore: ObservableObject {
         notes: String,
         includeScanPhotos: Bool = false,
         scanPhotoCount: Int = 8,
-        cadContext: CadContext? = nil
+        cadContext: CadContext? = nil,
+        maxAttempts: Int? = nil
     ) async -> Bool {
         await run(.cad) {
             guard let project = self.project else { return }
@@ -371,6 +372,7 @@ final class StudioStore: ObservableObject {
             if let contextPayload = cadContext?.requestPayload() {
                 body["cad_context"] = contextPayload
             }
+            if let maxAttempts { body["max_attempts"] = maxAttempts }
             // For this rebuild only. Studio's own setup, and the key in it, stay as they are.
             if let provider = plan.provider {
                 body["ai_provider"] = provider.id
@@ -385,7 +387,24 @@ final class StudioStore: ObservableObject {
     func cancelCad() async { await cadRequest("cancel", body: nil) }
     func replyToCad(_ message: String) async -> Bool { await cadRequest("reply", body: ["message": message]) }
 
-    func changeCad(_ text: String) async -> Bool { await cadRequest("request-changes", body: ["instructions": text]) }
+    func changeCad(
+        _ text: String,
+        cadContext: CadContext? = nil,
+        includeScanPhotos: Bool = false,
+        scanPhotoCount: Int = 8,
+        maxAttempts: Int? = nil
+    ) async -> Bool {
+        var body: [String: Any] = [
+            "instructions": text,
+            "include_scan_photos": includeScanPhotos,
+        ]
+        if includeScanPhotos { body["scan_photo_count"] = scanPhotoCount }
+        if let contextPayload = cadContext?.requestPayload() {
+            body["cad_context"] = contextPayload
+        }
+        if let maxAttempts { body["max_attempts"] = maxAttempts }
+        return await cadRequest("request-changes", body: body)
+    }
 
     @discardableResult
     private func cadRequest(_ what: String, body: [String: Any]?) async -> Bool {
@@ -530,6 +549,29 @@ final class StudioStore: ObservableObject {
                 throw OrbitSyncManager.StudioError.refused(0, "Studio opened another version of this model in the slicer. Update Studio on your Mac to choose the version, or use Share for Printing.")
             }
         }
+    }
+
+    /// Fetch up to `maxBytes` of an artifact as safe plain text using `?inline=1` without keeping the file.
+    func previewText(_ path: String, maxBytes: Int = 512 * 1024) async throws -> (text: String, truncated: Bool, totalBytes: Int) {
+        let file = try await sync.download(PreviewableFile.inlinePreviewPath(for: path))
+        defer { try? FileManager.default.removeItem(at: file) }
+        let totalBytes = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        let chunk = try handle.read(upToCount: maxBytes) ?? Data()
+        let truncated = totalBytes > maxBytes
+        let decoded = String(data: chunk, encoding: .utf8) ?? String(decoding: chunk, as: UTF8.self)
+        return (decoded, truncated, max(totalBytes, chunk.count))
+    }
+
+    /// Download a file to a temporary preview URL without presenting the share sheet or locking `.share`.
+    func downloadForPreview(_ path: String, name: String) async throws -> URL {
+        let downloaded = try await sync.download(PreviewableFile.inlinePreviewPath(for: path))
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Preview-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let target = folder.appendingPathComponent(PreviewableFile.safeName(name))
+        try FileManager.default.moveItem(at: downloaded, to: target)
+        return target
     }
 
     /// Download a file under a name that makes sense outside the app.

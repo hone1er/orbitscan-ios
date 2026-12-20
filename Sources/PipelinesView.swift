@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-import QuickLook
 import SwiftUI
 
 /// The pipelines Studio has, and what they did for this project.
@@ -28,6 +27,7 @@ struct PipelinesView: View {
                         Text("No extension is running. Start them on the Mac that runs Studio, then pull down to refresh.")
                     }
                 }
+                .listRowBackground(StudioTheme.card)
             }
             if !store.runs.isEmpty {
                 Section("Runs for This Project") {
@@ -35,10 +35,12 @@ struct PipelinesView: View {
                         NavigationLink(value: Screen.run(run.id)) { RunRow(run: run) }
                     }
                 }
+                .listRowBackground(StudioTheme.card)
             }
         }
         .navigationTitle("Pipelines")
         .navigationBarTitleDisplayMode(.inline)
+        .studioListStyle()
         .task { await load() }
         .refreshable { await load() }
     }
@@ -130,6 +132,7 @@ struct PipelineView: View {
         }
         .navigationTitle(store.pipeline(id)?.name ?? "Pipeline")
         .navigationBarTitleDisplayMode(.inline)
+        .studioListStyle()
         .scrollDismissesKeyboard(.interactively)
         .task { await store.loadPipelines() }
         .refreshable { await store.loadPipelines() }
@@ -250,8 +253,7 @@ struct PipelineRunView: View {
     let id: String
 
     @State private var message = ""
-    @State private var preview: URL?
-    @State private var shared: SharedFile?
+    @State private var previewFile: PreviewableFile?
 
     private var run: PipelineRun? { store.runs.first { $0.id == id } }
     private var isBusy: Bool { store.busy.contains(.pipeline) }
@@ -270,6 +272,7 @@ struct PipelineRunView: View {
                     }
                     if run.status == .interrupted { Text("Run the pipeline again to finish it.") }
                 }
+                .listRowBackground(StudioTheme.card)
                 if let step = run.question { questionSection(run, step) }
                 ForEach(run.steps) { step in
                     Section {
@@ -277,6 +280,7 @@ struct PipelineRunView: View {
                     } header: {
                         Text("\(step.id + 1). \(step.title(store.extensions))").textCase(nil)
                     }
+                    .listRowBackground(StudioTheme.card)
                 }
             } else {
                 Text("This run is no longer in Studio.")
@@ -284,8 +288,10 @@ struct PipelineRunView: View {
         }
         .navigationTitle(run?.name ?? "Run")
         .navigationBarTitleDisplayMode(.inline)
-        .quickLookPreview($preview)
-        .sheet(item: $shared) { ActivitySheet(url: $0.url) }
+        .studioListStyle()
+        .sheet(item: $previewFile) { file in
+            FilePreviewSheet(store: store, file: file, version: run?.updated ?? "")
+        }
         .refreshable { await store.loadRun(id) }
         .task(id: run?.isActive) {
             // Most steps take a second or two, so follow closely while this screen is open.
@@ -333,8 +339,17 @@ struct PipelineRunView: View {
         }
         .accessibilityElement(children: .combine)
         ForEach(step.files) { file in
-            Button { open(file) } label: { Label(file.name, systemImage: "doc") }
-                .disabled(store.busy.contains(.share))
+            let previewable = PreviewableFile(name: file.name, path: file.path)
+            Button { open(file) } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: previewable.icon).foregroundStyle(StudioTheme.cyan)
+                    Text(file.name).foregroundStyle(StudioTheme.text).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 6)
+                    StudioBadge(text: previewable.badgeLabel, color: StudioTheme.sky)
+                    Image(systemName: "eye").font(.caption).foregroundStyle(StudioTheme.muted)
+                }
+            }
+            .accessibilityLabel("Preview \(file.name)")
         }
     }
 
@@ -368,11 +383,8 @@ struct PipelineRunView: View {
         }
     }
 
-    /// Show what the phone can show. Everything else goes straight to the share sheet.
+    /// Preview inline first; downloading/sharing is an explicit action inside the preview sheet.
     private func open(_ file: PipelineRun.File) {
-        Task {
-            guard let url = await store.fileToShare(file.path, name: file.name) else { return }
-            if QLPreviewController.canPreview(url as NSURL) { preview = url } else { shared = SharedFile(url: url) }
-        }
+        previewFile = PreviewableFile(name: file.name, path: file.path)
     }
 }

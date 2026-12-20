@@ -9,6 +9,7 @@ struct OrbitScanCompanionApp: App {
         WindowGroup {
             RootView(app: .shared)
                 .preferredColorScheme(.dark)
+                .tint(StudioTheme.cyan)
         }
     }
 }
@@ -149,6 +150,7 @@ struct RootView: View {
             }
         }
         .animation(.easeInOut(duration: 0.25), value: app.cameraIsOpen)
+        .studioCanvas()
         .studioSheets(app.link, discovery: app.discovery)
         .modifier(PhotoProblemAlert(sync: app.sync))
         .onChange(of: scenePhase) { _, phase in

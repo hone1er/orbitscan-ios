@@ -18,23 +18,33 @@ struct ProjectView: View {
                 List {
                     if !sync.studioReady {
                         Section { ReconnectRow(sync: sync, link: app.link) }
+                            .listRowBackground(StudioTheme.card)
                     }
                     PhotosSection(
                         app: app, store: store, sync: sync, project: project,
                         waiting: waiting(for: project), showUploads: $showUploads
                     )
+                    .listRowBackground(StudioTheme.card)
                     ModelSection(store: store, project: project, waiting: waiting(for: project))
+                        .listRowBackground(StudioTheme.card)
                     if let model = project.model {
                         SizeSection(store: store, project: project, model: model)
+                            .listRowBackground(StudioTheme.card)
                         ImproveSection(store: store, project: project)
+                            .listRowBackground(StudioTheme.card)
                         ShareSection(store: store, project: project, model: model)
+                            .listRowBackground(StudioTheme.card)
                         PipelineSection(store: store)
+                            .listRowBackground(StudioTheme.card)
                     }
                 }
+                .studioListStyle()
                 .navigationTitle(project.name)
                 .refreshable { await store.refreshAll() }
             } else {
                 ProgressView("Opening the project…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .studioCanvas()
             }
         }
         .navigationBarTitleDisplayMode(.inline)
@@ -48,12 +58,17 @@ struct ProjectView: View {
 
 extension View {
     /// The one thing to do next is filled in; everything else is quieter.
+    @ViewBuilder
     func stepButton(isNext: Bool) -> some View {
-        Group {
-            if isNext { buttonStyle(.borderedProminent) } else { buttonStyle(.bordered) }
+        if isNext {
+            buttonStyle(StudioPrimaryButtonStyle())
+                .listRowSeparator(.hidden)
+        } else {
+            buttonStyle(.bordered)
+                .controlSize(.large)
+                .tint(StudioTheme.cyan)
+                .listRowSeparator(.hidden)
         }
-        .controlSize(.large)
-        .listRowSeparator(.hidden)
     }
 }
 
@@ -328,6 +343,7 @@ struct SizeSheet: View {
             }
             .navigationTitle(measured == nil ? "Real Size" : "Real Distance")
             .navigationBarTitleDisplayMode(.inline)
+            .studioListStyle()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {

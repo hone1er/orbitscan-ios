@@ -388,5 +388,40 @@ check(clampedMeasurement.feature.count == CadContext.maxFeatureLength, "Critical
 let clampedDraft = CadContext.MeasurementDraft(feature: longFeature, mmText: "12.0").resolved
 check(clampedDraft?.feature.count == CadContext.maxFeatureLength, "MeasurementDraft.resolved clamps feature to 80 chars")
 
+// MARK: In-app file preview metadata & inline URL helper
+for (filename, expected) in [
+    ("face_relief_sheet.png", PreviewableFile.Kind.image),
+    ("shot.JPG", .image),
+    ("photo.webp", .image),
+    ("rebuilt_cad_mm.step", .text),
+    ("model.stp", .text),
+    ("report.md", .text),
+    ("index.html", .text),
+    ("diagram.svg", .text),
+    ("metrics.json", .text),
+    ("script.py", .text),
+    ("rebuilt_cad_mm.stl", .mesh),
+    ("summary.pdf", .pdf),
+    ("archive.zip", .other),
+    ("README", .other),
+] {
+    check(PreviewableFile.inferKind(name: filename) == expected, "PreviewableFile classifies \(filename) as \(expected.rawValue)")
+}
+check(PreviewableFile.safeName("../../evil\r\nfile.png") == "evilfile.png", "PreviewableFile.safeName strips traversal and CR/LF")
+check(PreviewableFile.inlinePreviewPath(for: "/api/a/file.png") == "/api/a/file.png?inline=1", "inlinePreviewPath appends ?inline=1")
+check(PreviewableFile.inlinePreviewPath(for: "/api/a/file.png?v=2") == "/api/a/file.png?v=2&inline=1", "inlinePreviewPath appends &inline=1 with existing query")
+check(PreviewableFile.inlinePreviewPath(for: "/api/a/file.png?inline=1") == "/api/a/file.png?inline=1", "inlinePreviewPath does not duplicate inline=1")
+check(PreviewableFile.inlinePreviewPath(for: "/api/a/file.png?v=2&inline=true#top") == "/api/a/file.png?v=2&inline=true#top", "inlinePreviewPath preserves inline=true and fragment")
+
+let previewJob = job(
+    "completed",
+    #""artifacts":[{"name":"cad_vs_scan_views.png","url":"/api/cad-agent/jobs/cad_1/artifacts/cad_vs_scan_views.png"},{"name":"../model.step","url":"/api/cad-agent/jobs/cad_1/artifacts/model.step"},{"name":"dup.png","url":"/api/cad-agent/jobs/cad_1/artifacts/cad_vs_scan_views.png"},{"name":"rebuilt_cad_mm.stl","url":"/api/cad-agent/jobs/cad_1/artifacts/rebuilt_cad_mm.stl"}]"#
+)
+check(previewJob.previewableFiles.count == 3, "CadJob.previewableFiles deduplicates by URL path")
+check(previewJob.previewableFiles.map(\.name) == ["cad_vs_scan_views.png", "model.step", "rebuilt_cad_mm.stl"],
+      "CadJob.previewableFiles sanitizes display names and keeps order")
+check(previewJob.previewableFiles.map(\.kind) == [.image, .text, .mesh],
+      "CadJob.previewableFiles infers kinds accurately")
+
 print(failures == 0 ? "All checks passed" : "\(failures) checks FAILED")
 exit(failures == 0 ? 0 : 1)

@@ -42,8 +42,11 @@ struct PictureSheet: View {
     var body: some View {
         NavigationStack {
             ZoomablePicture(store: store, path: picture.path, version: picture.version)
+                .background(StudioTheme.bg)
                 .navigationTitle("CAD and Scan")
                 .navigationBarTitleDisplayMode(.inline)
+                .toolbarBackground(StudioTheme.bg2.opacity(0.95), for: .navigationBar)
+                .toolbarColorScheme(.dark, for: .navigationBar)
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
         }
     }

@@ -33,8 +33,17 @@ struct ProjectsView: View {
             }
         }
         .navigationTitle("Projects")
+        .studioCanvas()
+        .toolbarBackground(StudioTheme.bg2.opacity(0.95), for: .navigationBar)
+        .toolbarColorScheme(.dark, for: .navigationBar)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) { StudioStatusButton(sync: sync, link: link) }
+            ToolbarItem(placement: .principal) {
+                HStack(spacing: 8) {
+                    StudioBrandMark(size: 24)
+                    Text("OrbitScan").font(.subheadline.weight(.bold)).foregroundStyle(StudioTheme.text)
+                }
+            }
             ToolbarItem(placement: .primaryAction) {
                 Button { showNewProject = true } label: { Label("New Project", systemImage: "plus") }
                     .disabled(!sync.studioReady)
@@ -73,6 +82,7 @@ struct ProjectsView: View {
                 } footer: {
                     if canShootOffline { Text(offlineNote) }
                 }
+                .listRowBackground(StudioTheme.card)
             }
             if !uploads.items.isEmpty {
                 Section {
@@ -83,6 +93,7 @@ struct ProjectsView: View {
                         )
                     }
                 }
+                .listRowBackground(StudioTheme.card)
             }
             Section {
                 ForEach(store.projects) { project in
@@ -100,7 +111,9 @@ struct ProjectsView: View {
                     }
                 }
             }
+            .listRowBackground(StudioTheme.card)
         }
+        .studioListStyle()
         .refreshable { await store.refreshAll() }
     }
 
@@ -144,7 +157,9 @@ struct ProjectsView: View {
             if canShootOffline { Text(offlineNote) }
         } actions: {
             if canShootOffline { offlineCamera.buttonStyle(.bordered) }
-            Button("Scan Studio's QR Code") { link.openScanner() }.buttonStyle(.borderedProminent)
+            Button("Scan Studio's QR Code") { link.openScanner() }
+                .buttonStyle(StudioPrimaryButtonStyle())
+                .frame(maxWidth: 260)
             if needsSignIn(sync) {
                 Button("Sign In with API Token") { link.openSignInOrConnection() }.buttonStyle(.bordered)
             } else if hasFailure {
@@ -174,9 +189,15 @@ struct StudioStatusButton: View {
     var body: some View {
         Button { link.openConnection() } label: {
             HStack(spacing: 6) {
-                Circle().fill(sync.studioReady ? Color.green : Color.orange).frame(width: 8, height: 8)
-                Text(sync.studioReady ? "Studio" : (sync.wantsConnection ? "Connecting…" : "Connect")).font(.subheadline)
+                Circle().fill(sync.studioReady ? StudioTheme.green : StudioTheme.amber).frame(width: 8, height: 8)
+                Text(sync.studioReady ? "Studio" : (sync.wantsConnection ? "Connecting…" : "Connect"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(StudioTheme.text)
             }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(StudioTheme.card2, in: Capsule())
+            .overlay(Capsule().strokeBorder(sync.studioReady ? StudioTheme.green.opacity(0.45) : StudioTheme.amber.opacity(0.45), lineWidth: 1))
         }
         .accessibilityLabel(sync.studioReady ? "Connected to Studio" : "Not connected to Studio")
         .accessibilityHint("Opens the connection menu")
@@ -225,8 +246,8 @@ private struct ProjectRow: View {
                 Text(project.statusText).font(.subheadline).foregroundStyle(Color.secondary)
             }
             Spacer(minLength: 0)
-            if isOpen { Text("Open").font(.caption.bold()).foregroundStyle(.tint) }
-            Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(Color.secondary)
+            if isOpen { StudioBadge(text: "OPEN", color: StudioTheme.cyan) }
+            Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(StudioTheme.muted)
         }
         .accessibilityElement(children: .combine)
     }
@@ -302,6 +323,7 @@ struct NewProjectSheet: View {
             }
             .navigationTitle("New Project")
             .navigationBarTitleDisplayMode(.inline)
+            .studioListStyle()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {

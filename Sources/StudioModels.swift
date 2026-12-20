@@ -1058,6 +1058,15 @@ struct CadJob: Identifiable, Equatable {
     /// The picture that compares the CAD model with the scan.
     var picturePath: String? { file("cad_vs_scan_views.png") ?? file("rebuilt_cad_mm_views.png") }
 
+    /// Every artifact attached to this job as a previewable item (safe display names, preserving server order).
+    var previewableFiles: [PreviewableFile] {
+        var seen: Set<String> = []
+        return files.compactMap { item in
+            guard seen.insert(item.path).inserted else { return nil }
+            return PreviewableFile(name: item.name, path: item.path)
+        }
+    }
+
     /// Faces exceeding 0.50 mm, ordered worst-first (tie-breaking by fixed face order).
     var missedFaces: [(face: CadFace, mm: Double)] {
         let order = Dictionary(uniqueKeysWithValues: CadFace.allCases.enumerated().map { ($1, $0) })
@@ -1090,6 +1099,96 @@ struct CadJob: Identifiable, Equatable {
         }
         return "Tighten overall fit and fine detail accuracy against the scan."
     }
+}
+
+/// Any artifact or render that can be inspected in-app before choosing to download or share it.
+struct PreviewableFile: Identifiable, Equatable, Hashable {
+    enum Kind: String, Equatable, Hashable {
+        case image, text, mesh, pdf, other
+    }
+
+    static let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "webp", "gif", "heic"]
+    static let textExtensions: Set<String> = [
+        "md", "txt", "log", "json", "py", "scad", "sc", "step", "stp",
+        "csv", "yaml", "yml", "xml", "html", "htm", "svg", "toml",
+    ]
+
+    let name: String
+    let path: String
+    var id: String { "\(path)#\(name)" }
+
+    init(name: String, path: String) {
+        self.name = Self.safeName(name)
+        self.path = path
+    }
+
+    var extensionLower: String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let dot = trimmed.lastIndex(of: "."), dot < trimmed.index(before: trimmed.endIndex) else { return "" }
+        return String(trimmed[trimmed.index(after: dot)...]).lowercased()
+    }
+
+    var kind: Kind { Self.inferKind(name: name) }
+    var isPreviewable: Bool { kind != .other }
+
+    var inlinePath: String { Self.inlinePreviewPath(for: path) }
+
+    var badgeLabel: String {
+        let ext = extensionLower
+        return ext.isEmpty ? "FILE" : ext.uppercased()
+    }
+
+    var icon: String {
+        switch kind {
+        case .image: return "photo"
+        case .text: return "doc.text"
+        case .mesh: return "cube.transparent"
+        case .pdf: return "doc.richtext"
+        case .other: return "doc"
+        }
+    }
+
+    static func inferKind(name: String) -> Kind {
+        let base = safeName(name)
+        guard let dot = base.lastIndex(of: "."), dot < base.index(before: base.endIndex) else { return .other }
+        let ext = String(base[base.index(after: dot)...]).lowercased()
+        if imageExtensions.contains(ext) { return .image }
+        if textExtensions.contains(ext) { return .text }
+        if ext == "stl" { return .mesh }
+        if ext == "pdf" { return .pdf }
+        return .other
+    }
+
+    static func inlinePreviewPath(for rawPath: String) -> String {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return trimmed }
+        let parts = trimmed.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
+        let baseAndQuery = String(parts[0])
+        let fragment = parts.count > 1 ? "#" + String(parts[1]) : ""
+        if let qIndex = baseAndQuery.firstIndex(of: "?") {
+            let query = baseAndQuery[baseAndQuery.index(after: qIndex)...]
+            let params = query.split(separator: "&")
+            if params.contains(where: { $0 == "inline=1" || $0 == "inline=true" }) {
+                return trimmed
+            }
+            let sep = query.isEmpty ? "" : "&"
+            return baseAndQuery + sep + "inline=1" + fragment
+        }
+        return baseAndQuery + "?inline=1" + fragment
+    }
+
+    static func safeName(_ raw: String) -> String {
+        let leaf = raw.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? ""
+        let trimmed = leaf.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+        guard !trimmed.isEmpty, trimmed != ".", trimmed != ".." else { return "File" }
+        return trimmed.hasPrefix(".") ? String(trimmed.drop(while: { $0 == "." })).nonEmptyOr("File") : trimmed
+    }
+}
+
+private extension String {
+    func nonEmptyOr(_ fallback: String) -> String { isEmpty ? fallback : self }
 }
 
 struct Printer: Identifiable, Equatable {

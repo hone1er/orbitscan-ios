@@ -212,9 +212,16 @@ struct ConnectionSheetView: View {
             }
             .navigationTitle("Studio Connection")
             .navigationBarTitleDisplayMode(.inline)
+            .studioListStyle()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") { dismiss() }
+                }
+                ToolbarItem(placement: .principal) {
+                    HStack(spacing: 7) {
+                        StudioBrandMark(size: 22)
+                        Text("Studio Connection").font(.subheadline.weight(.bold)).foregroundStyle(StudioTheme.text)
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     if !sync.isConnected || link.hasPendingManualEdits {
@@ -236,6 +243,7 @@ struct ConnectionSheetView: View {
                 discovery.stopBrowsing()
             }
         }
+        .tint(StudioTheme.cyan)
     }
 
     private var statusSection: some View {

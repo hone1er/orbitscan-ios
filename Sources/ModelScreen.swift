@@ -43,7 +43,7 @@ struct ModelScreen: View {
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            StudioTheme.canvasBackground
             if let mesh, let displayedModel {
                 ModelSceneView(
                     mesh: mesh,
@@ -94,12 +94,14 @@ struct ModelScreen: View {
                 versionPicker
                     .padding(.horizontal)
                     .padding(.vertical, 8)
-                    .background(.bar)
+                    .background(StudioTheme.bg2.opacity(0.95))
             }
         }
         .safeAreaInset(edge: .bottom) { footer }
         .navigationTitle(file?.title ?? "3D Model")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(StudioTheme.bg2.opacity(0.95), for: .navigationBar)
+        .toolbarColorScheme(.dark, for: .navigationBar)
         .toolbar {
             if files.count > 1, isFlat {
                 ToolbarItem(placement: .principal) { versionPicker.frame(width: 320) }
@@ -156,7 +158,7 @@ struct ModelScreen: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, isFlat ? 6 : 12)
-        .background(.bar)
+        .background(StudioTheme.bg2.opacity(0.95))
     }
 
     private var clearButton: some View {

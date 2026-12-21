@@ -19,6 +19,16 @@ struct JSON {
         let value = num.doubleValue
         return value.isFinite ? value : nil
     }
+    /// Finite integer value, refusing JSON booleans (`true`/`false`) that bridge to `NSNumber`.
+    var finiteInt: Int? {
+        guard let value = finiteNumber else { return nil }
+        return Int(value.rounded(.towardZero))
+    }
+    /// Strict JSON boolean (`true`/`false`), returning `nil` for numbers or strings.
+    var strictBool: Bool? {
+        guard let num = raw as? NSNumber, CFGetTypeID(num) == CFBooleanGetTypeID() else { return nil }
+        return num.boolValue
+    }
     var int: Int? { (raw as? NSNumber)?.intValue }
     var bool: Bool { (raw as? NSNumber)?.boolValue ?? false }
     /// Nil for an empty text, so callers can use `??`.
@@ -246,6 +256,8 @@ struct ProjectDetail: Equatable {
     let modelVersion: String
     /// Structured CAD context remembered by Studio from the last rebuild of this project, if any.
     let lastCadContext: CadContext?
+    /// Live turntable auto-scan state for this project, if one is active or recently finished.
+    let autoScan: AutoScanState?
 
     init?(_ json: JSON) {
         guard let id = json["id"].string else { return nil }
@@ -305,6 +317,7 @@ struct ProjectDetail: Equatable {
         }
         modelVersion = ([id, handoff["best_stl"]["size_bytes"].int.map(String.init) ?? "-"] + parts).joined(separator: "|")
         lastCadContext = CadContext(json["last_cad_context"])
+        autoScan = AutoScanState(json["auto_scan"])
     }
 
     static func == (a: ProjectDetail, b: ProjectDetail) -> Bool {
@@ -314,6 +327,7 @@ struct ProjectDetail: Equatable {
             && a.cadPreviewJobId == b.cadPreviewJobId && a.cadPreviewRevision == b.cadPreviewRevision
             && a.cadToScanTransform == b.cadToScanTransform && a.stepPath == b.stepPath
             && a.modelVersion == b.modelVersion && a.matPreset == b.matPreset && a.lastCadContext == b.lastCadContext
+            && a.autoScan == b.autoScan
     }
 
     private static func stableHash(_ data: Data) -> String {
@@ -1199,6 +1213,111 @@ struct Printer: Identifiable, Equatable {
         guard let id = json["id"].string else { return nil }
         self.id = id
         name = json["name"].string ?? id
+    }
+}
+
+/// Live state of a turntable auto-scan (automated multi-ring or Auto Turntable · Manual Arm).
+struct AutoScanState: Equatable {
+    enum Status: Equatable {
+        case running
+        case waitingForArm
+        case completed
+        case stopped
+        case failed
+        case stopFailed
+        case other(String)
+
+        init(raw: String) {
+            switch raw {
+            case "running": self = .running
+            case "waiting_for_arm": self = .waitingForArm
+            case "completed": self = .completed
+            case "stopped": self = .stopped
+            case "failed": self = .failed
+            case "stop_failed": self = .stopFailed
+            default: self = .other(raw)
+            }
+        }
+
+        /// True while the camera should open and stay awake (actively spinning or paused for arm adjustment).
+        var keepsCameraAwake: Bool {
+            self == .running || self == .waitingForArm
+        }
+    }
+
+    let status: Status
+    let manualArm: Bool
+    let autoReconstruct: Bool
+    /// 1-based ring number for display.
+    let ringIndex: Int
+    /// Nil for open-ended manual-arm scans.
+    let totalRings: Int?
+    let ringCompletedShots: Int
+    let shotsPerRing: Int
+    let capturedPhotos: Int
+    let nextSuggestedDeg: Double?
+    let message: String?
+
+    init?(_ json: JSON) {
+        guard json.raw is [String: Any], let rawStatus = json["status"].string else { return nil }
+        status = Status(raw: rawStatus)
+        manualArm = json["manual_arm"].strictBool ?? false
+        autoReconstruct = json["auto_reconstruct"].strictBool ?? false
+        let rawRing = json["ring_index"].finiteInt ?? 1
+        ringIndex = max(1, rawRing)
+        if let total = json["total_rings"].finiteInt, total > 0 {
+            totalRings = total
+        } else {
+            totalRings = nil
+        }
+        let shots = max(0, json["shots_per_ring"].finiteInt ?? 0)
+        shotsPerRing = shots
+        if let ringShots = json["ring_completed_shots"].finiteInt {
+            ringCompletedShots = max(0, ringShots)
+        } else if let totalCompleted = json["completed_shots"].finiteInt {
+            let offset = shots > 0 ? max(0, (ringIndex - 1) * shots) : 0
+            ringCompletedShots = max(0, totalCompleted - offset)
+        } else {
+            ringCompletedShots = 0
+        }
+        capturedPhotos = max(0, json["captured_photos"].finiteInt ?? 0)
+        if let deg = json["next_suggested_deg"].finiteNumber, deg >= 0, deg <= 180 {
+            nextSuggestedDeg = deg
+        } else {
+            nextSuggestedDeg = nil
+        }
+        message = json["message"].string
+    }
+
+    var isActive: Bool { status.keepsCameraAwake }
+
+    var canBuildOnFinish: Bool {
+        autoReconstruct && capturedPhotos >= ProjectDetail.fewestPhotos
+    }
+
+    var finishButtonTitle: String {
+        canBuildOnFinish ? "Finish & Build" : "Finish Scan"
+    }
+
+    var armMoveGuidance: String {
+        if let deg = nextSuggestedDeg {
+            return "Move to ~\(Int(deg.rounded()))°, check framing, then start."
+        }
+        switch ringIndex {
+        case 1: return "Move to ~40°, check framing, then start."
+        case 2: return "Move to ~58°, check framing, then start."
+        default: return "Adjust arm angle if needed, check framing, or finish."
+        }
+    }
+
+    func runningSummary(includeTotal: Bool = true) -> String {
+        let base = shotsPerRing > 0
+            ? "Ring \(ringIndex) · \(ringCompletedShots)/\(shotsPerRing)"
+            : "Ring \(ringIndex)"
+        if includeTotal && ringIndex > 1 && capturedPhotos > 0 {
+            return "\(base) · \(capturedPhotos) total"
+        }
+        return base
     }
 }
 

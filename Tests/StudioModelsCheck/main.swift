@@ -426,5 +426,84 @@ check(previewJob.previewableFiles.map(\.name) == ["cad_vs_scan_views.png", "mode
 check(previewJob.previewableFiles.map(\.kind) == [.image, .text, .mesh],
       "CadJob.previewableFiles infers kinds accurately")
 
+// MARK: Auto-Scan (Manual Arm & Turntable)
+check(AutoScanState(json("{}")) == nil, "AutoScanState refuses object without status")
+check(AutoScanState(json("null")) == nil, "AutoScanState refuses null")
+
+let runningManual = AutoScanState(json("""
+{"status":"running","manual_arm":true,"auto_reconstruct":true,"ring_index":2,"total_rings":null,
+ "ring_completed_shots":5,"shots_per_ring":18,"captured_photos":23,"next_suggested_deg":null,"message":"Scanning ring 2"}
+"""))!
+check(runningManual.status == .running && runningManual.isActive && runningManual.manualArm && runningManual.autoReconstruct,
+      "running manual-arm AutoScanState decodes active flags")
+check(runningManual.totalRings == nil && runningManual.ringIndex == 2 && runningManual.ringCompletedShots == 5 && runningManual.shotsPerRing == 18 && runningManual.capturedPhotos == 23,
+      "running manual-arm AutoScanState decodes ring counts and nil total_rings")
+check(runningManual.runningSummary() == "Ring 2 · 5/18 · 23 total", "runningSummary includes total photos on ring 2+")
+
+let runningRing1 = AutoScanState(json("""
+{"status":"running","manual_arm":true,"auto_reconstruct":true,"ring_index":1,"ring_completed_shots":4,"shots_per_ring":18,"captured_photos":4}
+"""))!
+check(runningRing1.runningSummary() == "Ring 1 · 4/18", "runningSummary omits redundant total on ring 1")
+
+let waitingRing1 = AutoScanState(json("""
+{"status":"waiting_for_arm","manual_arm":true,"auto_reconstruct":true,"ring_index":1,"total_rings":null,
+ "ring_completed_shots":18,"shots_per_ring":18,"captured_photos":18,"next_suggested_deg":40.0,"message":"Ring 1 done"}
+"""))!
+check(waitingRing1.status == .waitingForArm && waitingRing1.isActive, "waiting_for_arm keeps camera awake")
+check(waitingRing1.armMoveGuidance == "Move to ~40°, check framing, then start.", "next_suggested_deg drives guidance text")
+check(waitingRing1.canBuildOnFinish && waitingRing1.finishButtonTitle == "Finish & Build",
+      "Finish & Build offered when auto_reconstruct=true and captured_photos >= 6")
+
+let waitingCustomDeg = AutoScanState(json("""
+{"status":"waiting_for_arm","manual_arm":true,"auto_reconstruct":false,"ring_index":1,"shots_per_ring":18,"captured_photos":18,"next_suggested_deg":37.6}
+"""))!
+check(waitingCustomDeg.armMoveGuidance == "Move to ~38°, check framing, then start.", "custom next_suggested_deg rounds cleanly")
+check(!waitingCustomDeg.canBuildOnFinish && waitingCustomDeg.finishButtonTitle == "Finish Scan",
+      "Finish Scan shown when auto_reconstruct is false")
+
+let waitingTooFew = AutoScanState(json("""
+{"status":"waiting_for_arm","manual_arm":true,"auto_reconstruct":true,"ring_index":1,"shots_per_ring":18,"captured_photos":5}
+"""))!
+check(!waitingTooFew.canBuildOnFinish && waitingTooFew.finishButtonTitle == "Finish Scan",
+      "Finish Scan shown when captured_photos < 6 even with auto_reconstruct=true")
+check(waitingTooFew.armMoveGuidance == "Move to ~40°, check framing, then start.", "Ring 1 fallback guidance suggests ~40°")
+
+let waitingRing2Fallback = AutoScanState(json("""
+{"status":"waiting_for_arm","manual_arm":true,"ring_index":2,"shots_per_ring":18,"captured_photos":36}
+"""))!
+check(waitingRing2Fallback.armMoveGuidance == "Move to ~58°, check framing, then start.", "Ring 2 fallback guidance suggests ~58°")
+
+let waitingRing3Fallback = AutoScanState(json("""
+{"status":"waiting_for_arm","manual_arm":true,"ring_index":3,"shots_per_ring":18,"captured_photos":54}
+"""))!
+check(waitingRing3Fallback.armMoveGuidance == "Adjust arm angle if needed, check framing, or finish.",
+      "Ring 3+ fallback guidance offers adjust or finish")
+
+// Strict JSON boolean / numeric guards and legacy completed_shots fallback
+let badTypesAutoScan = AutoScanState(json("""
+{"status":"running","manual_arm":1,"auto_reconstruct":"true","ring_index":true,"total_rings":true,
+ "ring_completed_shots":true,"shots_per_ring":true,"captured_photos":true,"next_suggested_deg":true}
+"""))!
+check(!badTypesAutoScan.manualArm && !badTypesAutoScan.autoReconstruct, "AutoScanState refuses non-boolean manual_arm/auto_reconstruct")
+check(badTypesAutoScan.ringIndex == 1 && badTypesAutoScan.totalRings == nil && badTypesAutoScan.ringCompletedShots == 0
+      && badTypesAutoScan.shotsPerRing == 0 && badTypesAutoScan.capturedPhotos == 0 && badTypesAutoScan.nextSuggestedDeg == nil,
+      "AutoScanState refuses JSON booleans in numeric fields")
+
+let legacyAutoScan = AutoScanState(json("""
+{"status":"running","ring_index":2,"total_rings":2,"completed_shots":22,"shots_per_ring":18,"captured_photos":22}
+"""))!
+check(legacyAutoScan.ringCompletedShots == 4 && legacyAutoScan.totalRings == 2,
+      "legacy completed_shots computes per-ring shot count cleanly")
+
+for term in ["completed", "stopped", "failed", "stop_failed", "unknown_future"] {
+    let st = AutoScanState(json(#"{"status":"\#(term)","ring_index":1}"#))!
+    check(!st.isActive, "terminal auto-scan status \(term) is not active")
+}
+
+let projWithAutoScan = project(extra: #""auto_scan":{"status":"waiting_for_arm","manual_arm":true,"auto_reconstruct":true,"ring_index":1,"shots_per_ring":18,"ring_completed_shots":18,"captured_photos":18,"next_suggested_deg":40}"#)
+check(projWithAutoScan.autoScan?.status == .waitingForArm && projWithAutoScan.autoScan?.ringIndex == 1,
+      "ProjectDetail decodes session.auto_scan")
+check(projWithAutoScan != project(), "ProjectDetail equality tracks autoScan")
+
 print(failures == 0 ? "All checks passed" : "\(failures) checks FAILED")
 exit(failures == 0 ? 0 : 1)

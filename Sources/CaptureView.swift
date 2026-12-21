@@ -261,6 +261,9 @@ struct CaptureView: View {
             }
             Spacer(minLength: 0)
             noticeCapsule
+            if let autoScan = activeAutoScan {
+                autoScanBanner(autoScan, isLandscape: false)
+            }
             zoomControls
             HStack(alignment: .bottom) {
                 LevelIndicatorOverlay(motion: camera.motion)
@@ -286,7 +289,18 @@ struct CaptureView: View {
                 counterPill.layoutPriority(1)
             }
             Spacer(minLength: 0)
-            if notice != nil { noticeCapsule } else { guidanceCapsule }
+            if let autoScan = activeAutoScan {
+                if notice != nil { noticeCapsule }
+                HStack(alignment: .bottom) {
+                    autoScanBanner(autoScan, isLandscape: true)
+                        .frame(maxWidth: 440, alignment: .leading)
+                    Spacer(minLength: 8)
+                }
+            } else if notice != nil {
+                noticeCapsule
+            } else {
+                guidanceCapsule
+            }
             // The zoom buttons stay in the middle as long as both sides leave room for them.
             HStack(alignment: .bottom, spacing: 6) {
                 LevelIndicatorOverlay(motion: camera.motion)
@@ -387,6 +401,171 @@ struct CaptureView: View {
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)
         .accessibilityHint("Shows photos waiting to be sent")
+    }
+
+    /// Active turntable auto-scan state (running or waiting for manual arm adjustment).
+    private var activeAutoScan: AutoScanState? {
+        guard let state = store.autoScan, state.isActive else { return nil }
+        return state
+    }
+
+    @ViewBuilder
+    private func autoScanBanner(_ state: AutoScanState, isLandscape: Bool) -> some View {
+        switch state.status {
+        case .running:
+            autoScanRunningPill(state, isLandscape: isLandscape)
+        case .waitingForArm:
+            autoScanWaitingCard(state, isLandscape: isLandscape)
+        default:
+            EmptyView()
+        }
+    }
+
+    private func autoScanRunningPill(_ state: AutoScanState, isLandscape: Bool) -> some View {
+        let isStopping = store.busy.contains(.stopAutoScan)
+        let summary = state.runningSummary(includeTotal: true)
+        return HStack(spacing: 10) {
+            Circle()
+                .fill(StudioTheme.green)
+                .frame(width: 8, height: 8)
+                .accessibilityHidden(true)
+            Text(summary)
+                .font(.subheadline.weight(.semibold).monospacedDigit())
+                .foregroundStyle(.white)
+                .lineLimit(isLandscape ? 1 : 2)
+                .minimumScaleFactor(0.8)
+            Spacer(minLength: 4)
+            Button(role: .destructive) {
+                Task { await store.stopAutoScan() }
+            } label: {
+                HStack(spacing: 4) {
+                    if isStopping {
+                        ProgressView().tint(.white)
+                    } else {
+                        Text("Stop")
+                            .font(.subheadline.weight(.bold))
+                    }
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+                .frame(minHeight: 44)
+                .background(StudioTheme.red.opacity(0.9), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(isStopping)
+            .accessibilityLabel("Stop turntable scan")
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 6)
+        .padding(.vertical, 4)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
+        )
+        .accessibilityElement(children: .contain)
+    }
+
+    private func autoScanWaitingCard(_ state: AutoScanState, isLandscape: Bool) -> some View {
+        let isBusy = store.busy.contains(.autoScan)
+        let isStopping = store.busy.contains(.stopAutoScan)
+        let nextRing = state.ringIndex + 1
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Circle()
+                    .fill(StudioTheme.amber)
+                    .frame(width: 8, height: 8)
+                    .accessibilityHidden(true)
+                Text("Ring \(state.ringIndex) Done — Move Arm · \(state.capturedPhotos) photos")
+                    .font(.subheadline.weight(.bold).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text(state.armMoveGuidance)
+                .font(.footnote)
+                .foregroundStyle(Color.white.opacity(0.88))
+                .fixedSize(horizontal: false, vertical: true)
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    startNextRingButton(nextRing: nextRing, isBusy: isBusy, isStopping: isStopping)
+                    finishAutoScanButton(state: state, isBusy: isBusy, isStopping: isStopping)
+                    quietStopAutoScanButton(isStopping: isStopping)
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    startNextRingButton(nextRing: nextRing, isBusy: isBusy, isStopping: isStopping)
+                    HStack(spacing: 8) {
+                        finishAutoScanButton(state: state, isBusy: isBusy, isStopping: isStopping)
+                        quietStopAutoScanButton(isStopping: isStopping)
+                    }
+                }
+            }
+        }
+        .padding(isLandscape ? 10 : 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(StudioTheme.amber.opacity(0.14))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(StudioTheme.amber.opacity(0.65), lineWidth: 1.5)
+        )
+        .accessibilityElement(children: .contain)
+    }
+
+    private func startNextRingButton(nextRing: Int, isBusy: Bool, isStopping: Bool) -> some View {
+        Button {
+            Task { await store.nextAutoScanRing() }
+        } label: {
+            HStack(spacing: 6) {
+                if isBusy { ProgressView().tint(StudioTheme.inkOnCyan) }
+                Text("Start Ring \(nextRing)")
+                    .font(.subheadline.weight(.bold))
+                    .lineLimit(1)
+            }
+            .frame(minHeight: 44)
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(isBusy || isStopping)
+        .accessibilityLabel("Start ring \(nextRing)")
+    }
+
+    private func finishAutoScanButton(state: AutoScanState, isBusy: Bool, isStopping: Bool) -> some View {
+        Button {
+            Task { await store.finishAutoScan(autoReconstruct: state.canBuildOnFinish) }
+        } label: {
+            Text(state.finishButtonTitle)
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+                .frame(minHeight: 44)
+        }
+        .buttonStyle(.bordered)
+        .tint(.white)
+        .disabled(isBusy || isStopping)
+        .accessibilityLabel(state.finishButtonTitle)
+    }
+
+    private func quietStopAutoScanButton(isStopping: Bool) -> some View {
+        Button(role: .destructive) {
+            Task { await store.stopAutoScan() }
+        } label: {
+            Group {
+                if isStopping {
+                    ProgressView().tint(StudioTheme.red)
+                } else {
+                    Text("Stop")
+                        .font(.subheadline.weight(.semibold))
+                }
+            }
+            .foregroundStyle(StudioTheme.red)
+            .padding(.horizontal, 8)
+            .frame(minHeight: 44)
+        }
+        .buttonStyle(.borderless)
+        .disabled(isStopping)
+        .accessibilityLabel("Stop turntable scan")
     }
 
     private var zoomControls: some View {

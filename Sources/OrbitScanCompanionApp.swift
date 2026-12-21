@@ -51,17 +51,18 @@ final class AppModel: ObservableObject {
 
         sync.$liveViewEnabled.removeDuplicates().filter { $0 }
             .sink { [weak self] _ in self?.openCamera() }.store(in: &watchers)
-        sync.studioEvents.filter { $0.type == "autoscan_update" }
-            .map { $0.message["auto_scan"]["status"].string == "running" }
-            .removeDuplicates().filter { $0 }
+        let autoScanActive = store.$autoScan
+            .map { $0?.isActive == true }
+            .removeDuplicates()
+        autoScanActive.filter { $0 }
             .sink { [weak self] _ in self?.openCamera() }.store(in: &watchers)
         // Continue where the user left off, once.
         store.$project.compactMap { $0?.id }.removeDuplicates()
             .sink { [weak self] _ in self?.projectShown() }.store(in: &watchers)
         sync.$needsProject.removeDuplicates().filter { $0 }
             .sink { [weak self] _ in self?.path = [] }.store(in: &watchers)
-        sync.$wantsConnection.combineLatest($cameraIsOpen, sync.uploads.$isSending)
-            .map { wanted, camera, sending in wanted && (camera || sending) }
+        sync.$wantsConnection.combineLatest($cameraIsOpen, sync.uploads.$isSending, autoScanActive)
+            .map { wanted, camera, sending, scanning in scanning || (wanted && (camera || sending)) }
             .removeDuplicates()
             // The screen locking would stop the camera, or the sending, in the middle.
             .sink { UIApplication.shared.isIdleTimerDisabled = $0 }.store(in: &watchers)
@@ -146,12 +147,12 @@ struct RootView: View {
                             }
                         }
                 }
-                .modifier(ProblemAlert(store: app.store))
             }
         }
         .animation(.easeInOut(duration: 0.25), value: app.cameraIsOpen)
         .studioCanvas()
         .studioSheets(app.link, discovery: app.discovery)
+        .modifier(ProblemAlert(store: app.store))
         .modifier(PhotoProblemAlert(sync: app.sync))
         .onChange(of: scenePhase) { _, phase in
             switch phase {

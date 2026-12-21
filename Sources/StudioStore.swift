@@ -30,8 +30,10 @@ final class StudioStore: ObservableObject {
     @Published var problem: String?
     /// Blurry photos are worth knowing about while still standing at the part.
     @Published private(set) var lastPhotoNote: PhotoNote?
+    /// Live turntable auto-scan state (active running or waiting for manual arm adjustment).
+    @Published private(set) var autoScan: AutoScanState?
 
-    enum Action: Hashable { case open, create, rename, delete, build, rescale, cleanup, cad, share, printer, deletePhoto, pipeline, cadKey }
+    enum Action: Hashable { case open, create, rename, delete, build, rescale, cleanup, cad, share, printer, deletePhoto, pipeline, cadKey, autoScan, stopAutoScan }
 
     struct PhotoNote: Equatable {
         let id: String
@@ -58,8 +60,11 @@ final class StudioStore: ObservableObject {
             .sink { [weak self] _ in
                 self?.project = nil
                 self?.cadJob = nil
+                self?.autoScan = nil
                 Task { await self?.loadProjects() }
             }.store(in: &watchers)
+        sync.$wantsConnection.removeDuplicates().filter { !$0 }
+            .sink { [weak self] _ in self?.autoScan = nil }.store(in: &watchers)
         Task { [weak self] in await self?.keepAsking() }
     }
 
@@ -87,6 +92,8 @@ final class StudioStore: ObservableObject {
                 )
             }
             refreshSoon()
+        case "autoscan_update":
+            applyAutoScanUpdate(AutoScanState(message["auto_scan"]))
         case "reconstruction_update", "reconstruction_complete", "metrology_updated", "session_updated", "autopilot_dispatched":
             refreshSoon()
         case "pipelines_triggered":
@@ -140,8 +147,15 @@ final class StudioStore: ObservableObject {
             return
         }
         guard let loaded = ProjectDetail(JSON(data: data)), id == sync.sessionId else { return }
-        if project?.id != loaded.id { cadJob = nil }
-        let finishedBuild = project?.id == loaded.id && project?.build.status == .running && loaded.build.status != .running
+        let switchedProject = project?.id != loaded.id
+        if switchedProject {
+            cadJob = nil
+            autoScan = loaded.autoScan?.isActive == true ? loaded.autoScan : nil
+        } else {
+            let nextAutoScan = loaded.autoScan?.isActive == true ? loaded.autoScan : nil
+            if autoScan != nextAutoScan { autoScan = nextAutoScan }
+        }
+        let finishedBuild = !switchedProject && project?.build.status == .running && loaded.build.status != .running
         if project != loaded { project = loaded }
         UserDefaults.standard.set(loaded.name, forKey: Self.lastNameKey)
         if finishedBuild {
@@ -174,6 +188,7 @@ final class StudioStore: ObservableObject {
         sync.projectChangedHere(id, name: reply["name"].string)
         project = nil
         cadJob = nil
+        autoScan = nil
         await loadProject()
         await loadProjects()
         await loadCad()
@@ -195,6 +210,7 @@ final class StudioStore: ObservableObject {
             self.projects.removeAll { $0.id == id }
             if self.project?.id == id || self.sync.sessionId == id {
                 self.project = nil
+                self.autoScan = nil
                 self.sync.rejoin()
             }
         }
@@ -606,9 +622,75 @@ final class StudioStore: ObservableObject {
         }.value
     }
 
+    // MARK: - Auto-Scan (Manual Arm & Turntable)
+
+    private func applyAutoScanUpdate(_ state: AutoScanState?) {
+        guard let state else {
+            if autoScan != nil { autoScan = nil }
+            return
+        }
+        if state.isActive {
+            if autoScan != state { autoScan = state }
+            return
+        }
+        if autoScan != nil { autoScan = nil }
+        if state.status == .failed || state.status == .stopFailed {
+            problem = state.message ?? "The turntable scan stopped with an error."
+        }
+        if state.status == .completed {
+            refreshSoon()
+        }
+    }
+
+    @discardableResult
+    func nextAutoScanRing() async -> Bool {
+        await run(.autoScan) {
+            guard let path = self.activeSessionPath else {
+                throw OrbitSyncManager.StudioError.refused(0, "No active project is open in Studio.")
+            }
+            let data = try await self.sync.request("POST", path + "/auto-scan/next-ring", timeout: 30)
+            if let state = AutoScanState(JSON(data: data)["auto_scan"]) {
+                self.applyAutoScanUpdate(state)
+            }
+        }
+    }
+
+    @discardableResult
+    func finishAutoScan(autoReconstruct: Bool? = nil) async -> Bool {
+        await run(.autoScan) {
+            guard let path = self.activeSessionPath else {
+                throw OrbitSyncManager.StudioError.refused(0, "No active project is open in Studio.")
+            }
+            let body: [String: Any]? = autoReconstruct.map { ["auto_reconstruct": $0] }
+            let data = try await self.sync.request("POST", path + "/auto-scan/finish", body: body, timeout: 30)
+            if let state = AutoScanState(JSON(data: data)["auto_scan"]) {
+                self.applyAutoScanUpdate(state)
+            } else {
+                self.autoScan = nil
+            }
+            await self.loadProject()
+        }
+    }
+
+    @discardableResult
+    func stopAutoScan() async -> Bool {
+        await run(.stopAutoScan) {
+            guard let path = self.activeSessionPath else {
+                throw OrbitSyncManager.StudioError.refused(0, "No active project is open in Studio.")
+            }
+            let data = try await self.sync.request("POST", path + "/auto-scan/stop", timeout: 30)
+            if let state = AutoScanState(JSON(data: data)["auto_scan"]) {
+                self.applyAutoScanUpdate(state)
+            } else {
+                self.autoScan = nil
+            }
+        }
+    }
+
     // MARK: - Helpers
 
     private var openPath: String? { project.flatMap { Self.path($0.id) } }
+    private var activeSessionPath: String? { openPath ?? Self.path(sync.sessionId) }
 
     private static func path(_ id: String, under kind: String = "sessions") -> String? {
         OrbitSyncManager.encodedSessionPathSegment(id).map { "/api/\(kind)/\($0)" }

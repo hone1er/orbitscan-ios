@@ -160,15 +160,29 @@ final class StudioLink: ObservableObject {
         return result
     }
 
-    func pair(_ payload: PairingPayload) {
+    func pair(_ payload: PairingPayload, keepSignIn: Bool? = nil) {
         let before = hubURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         // A token typed for another address is not for the Studio of this code.
         if before != payload.hubBaseURL.lowercased() { manualToken = "" }
         hubURL = payload.hubBaseURL
-        if let pin = payload.certPinSHA256, !pin.isEmpty {
+        if let pk = payload.publicKeySHA256, !pk.isEmpty {
+            let altHosts = payload.alternateBaseURLs.compactMap { ConnectionValidation.normalizedHost(ofHubURL: $0) }
+            sync.trustPublicKeyFromQR(pk, hosts: [payload.host] + altHosts)
+            // Clear any stale leaf cert pin so pairing uses public-key trust (survives USB-C/Wi-Fi cert reissues).
+            certPin = ""
+        } else if let pin = payload.certPinSHA256, !pin.isEmpty {
             certPin = pin
         } else if before != payload.hubBaseURL.lowercased() {
             certPin = ""
+        }
+        sync.mergeKnownAddressesFromQR(
+            primary: payload.hubBaseURL,
+            alternates: payload.alternateBaseURLs,
+            publicKeySHA256: payload.publicKeySHA256
+        )
+        if let pairCode = payload.pairCode, let pk = payload.publicKeySHA256 {
+            let keep = keepSignIn ?? defaults.bool(forKey: "orbitscan.staySignedIn")
+            sync.stagePairCode(pairCode, expectedPublicKeySHA256: pk, keep: keep)
         }
         if let session = payload.sessionId, !session.isEmpty {
             sync.sessionId = session
@@ -201,11 +215,11 @@ private struct StudioSheets: ViewModifier {
             case .scanner:
                 QRScannerSheetView(onCodeScanned: link.scanned)
             case .confirm(let payload):
-                QRPairingConfirmSheetView(
+                StudioPairingConfirmSheetView(
                     payload: payload,
                     currentHubURL: link.hubURL,
                     currentCertPin: link.certPin,
-                    onConfirm: { link.pair(payload) },
+                    onConfirm: { keep in link.pair(payload, keepSignIn: keep) },
                     onCancel: { link.dismissSheet() }
                 )
             case .trust(let pending):

@@ -268,7 +268,7 @@ final class UploadQueue: ObservableObject {
 
         var request = baseRequest
         request.httpMethod = "POST"
-        request.timeoutInterval = 90
+        request.timeoutInterval = max(30, urlSession.configuration.timeoutIntervalForRequest)
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
 
         let task = urlSession.uploadTask(with: request, fromFile: bodyURL) { [weak self] data, response, error in

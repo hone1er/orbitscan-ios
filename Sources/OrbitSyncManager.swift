@@ -30,11 +30,7 @@ struct PendingCertificateTrust: Identifiable, Equatable {
     }
 
     static func formatSHA256(_ hex: String) -> String {
-        stride(from: 0, to: hex.count, by: 2).compactMap { idx -> String? in
-            let start = hex.index(hex.startIndex, offsetBy: idx)
-            let end = hex.index(start, offsetBy: 2, limitedBy: hex.endIndex) ?? hex.endIndex
-            return String(hex[start..<end]).uppercased()
-        }.joined(separator: ":")
+        ConnectionValidation.formatSHA256(hex)
     }
 }
 
@@ -43,116 +39,6 @@ struct SignInRequest: Identifiable, Equatable {
     let id = UUID()
     let studio: String
     let message: String
-}
-
-/// What a scanned code turned out to be, so the scanner can say why one was refused.
-enum PairingParseResult: Equatable {
-    case valid(PairingPayload)
-    case needsHTTPS(host: String)
-    case unsupportedHost(host: String)
-    case notOrbitScan
-}
-
-/// Parsed and strictly validated result from scanning an OrbitScan Studio QR code (`/api/qr` or `/api/bench-qr`).
-/// Only `https://` URLs targeting a verified local LAN / `.local` host (and optional valid 64-hex SHA-256 pin) are accepted.
-struct PairingPayload: Identifiable, Equatable {
-    let id = UUID()
-    let hubBaseURL: String
-    let host: String
-    let sessionId: String?
-    let certPinSHA256: String?
-
-    var formattedPin: String? {
-        certPinSHA256.map(PendingCertificateTrust.formatSHA256)
-    }
-
-    static func parse(_ raw: String) -> PairingPayload? {
-        guard case .valid(let payload) = parseDetailed(raw) else { return nil }
-        return payload
-    }
-
-    static func parseDetailed(_ raw: String) -> PairingParseResult {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return .notOrbitScan }
-
-        // 1. JSON pairing payload: {"hub":"https://...","session":"...","pin":"..."}
-        if trimmed.hasPrefix("{") {
-            guard let data = trimmed.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let rawHub = (obj["hub"] as? String) ?? (obj["url"] as? String) else {
-                return .notOrbitScan
-            }
-            let rawSession = (obj["session"] as? String) ?? (obj["session_id"] as? String)
-            let rawPin = (obj["pin"] as? String) ?? (obj["sha256"] as? String)
-            return validateAndBuild(rawHub: rawHub, rawSession: rawSession, rawPin: rawPin)
-        }
-
-        guard let components = URLComponents(string: trimmed) else { return .notOrbitScan }
-        let scheme = (components.scheme ?? "").lowercased()
-        let items = components.queryItems ?? []
-        let rawSession = items.first(where: { $0.name == "session" || $0.name == "session_id" })?.value
-        let rawPin = items.first(where: { $0.name == "pin" || $0.name == "sha256" })?.value
-
-        // 2. Custom scheme: orbitscan://pair?hub=https://...&session=...&pin=...
-        if scheme == "orbitscan" {
-            guard let rawHub = items.first(where: { $0.name == "hub" || $0.name == "url" })?.value else {
-                return .notOrbitScan
-            }
-            return validateAndBuild(rawHub: rawHub, rawSession: rawSession, rawPin: rawPin)
-        }
-
-        // 3. Direct OrbitScan Studio QR URL: https://<lan-host>:8443/phone?session=<id>
-        return validateAndBuild(rawHub: trimmed, rawSession: rawSession, rawPin: rawPin)
-    }
-
-    private static func validateAndBuild(
-        rawHub: String,
-        rawSession: String?,
-        rawPin: String?
-    ) -> PairingParseResult {
-        let cleanedHub = rawHub.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let comps = URLComponents(string: cleanedHub),
-              let scheme = comps.scheme?.lowercased(), scheme == "https" || scheme == "http",
-              comps.user == nil,
-              comps.password == nil,
-              let host = comps.host,
-              !host.isEmpty else {
-            return .notOrbitScan
-        }
-        // First the host: for a website, "requires HTTPS" would be the wrong advice.
-        guard OrbitSyncManager.isLocalLANHost(host) else { return .unsupportedHost(host: host) }
-        guard scheme == "https" else { return .needsHTTPS(host: host) }
-
-        if let port = comps.port, !(1...65535).contains(port) {
-            return .notOrbitScan
-        }
-
-        // Validate optional certificate pin: if supplied, must be exact 64 hex chars (SHA-256) with no stray characters
-        var validatedPin: String?
-        if let rawPinStr = rawPin?.trimmingCharacters(in: .whitespacesAndNewlines), !rawPinStr.isEmpty {
-            guard case .valid(let normalized) = ConnectionValidation.validateCertPin(rawPinStr) else {
-                return .notOrbitScan
-            }
-            validatedPin = normalized
-        }
-
-        var validatedSession: String?
-        if let rawSess = rawSession?.trimmingCharacters(in: .whitespacesAndNewlines), !rawSess.isEmpty {
-            guard OrbitSyncManager.encodedSessionPathSegment(rawSess) != nil else { return .notOrbitScan }
-            validatedSession = rawSess
-        }
-
-        let formattedHost = host.contains(":") ? "[\(host)]" : host
-        let portPart = comps.port.map { ":\($0)" } ?? ""
-        let normalizedBase = "https://\(formattedHost)\(portPart)"
-
-        return .valid(PairingPayload(
-            hubBaseURL: normalizedBase,
-            host: host,
-            sessionId: validatedSession,
-            certPinSHA256: validatedPin
-        ))
-    }
 }
 
 /// Synchronizes auth, sessions, remote shutter triggers, clock offset, and 48MP + LiDAR uploads
@@ -198,6 +84,13 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     /// Typed before connecting, when the Studio's identity is not known yet. Meant for this address only, and
     /// used only after the certificate there was verified.
     private var pendingToken: (token: String, host: String, keep: Bool)?
+    /// Single-use QR pairing code staged ONLY alongside a required 64-hex Studio public key `pk`.
+    private struct StagedPairCode {
+        let code: String
+        let expectedPublicKeySHA256: String
+        let keep: Bool
+    }
+    private var stagedPairCode: StagedPairCode?
 
     /// Optional explicit SHA-256 hex fingerprint (64 hex chars) to pin the Studio TLS leaf cert (thread-safe).
     var pinnedCertSHA256: String {
@@ -226,11 +119,17 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     private static let trustedCertsStorageKey = "org.orbitscan.ios.trustedLocalCerts.v1"
     private static let trustedKeysStorageKey = "org.orbitscan.ios.trustedStudioKeys.v1"
     private static let addressesStorageKey = "org.orbitscan.ios.studioAddresses.v1"
+    private static let connectedStudioKeyStorageKey = "org.orbitscan.ios.connectedStudioKey.v1"
     private static let autoConnectStorageKey = "org.orbitscan.ios.autoConnect.v1"
+    private static let instanceIdStorageKey = "org.orbitscan.ios.instanceId.v1"
     private static let reconnectDelays: [Double] = [0.3, 1, 2, 3, 5]
 
     private var _pinnedCertSHA256: String = ""
+    /// Dedicated session for WebSocket and lightweight API control calls.
     private var urlSession: URLSession!
+    /// Separate session for heavy 48MP HEIF + LiDAR uploads so uploads never starve control/WS traffic.
+    private var uploadURLSession: URLSession!
+    private let instanceId: String
     private var wsTask: URLSessionWebSocketTask?
     private var syncSamples: [(rtt: Double, offset: Double)] = []
     /// host -> SHA-256 of the Studio public key the user approved. Studio keeps its key when its certificate is
@@ -245,8 +144,15 @@ final class OrbitSyncManager: NSObject, ObservableObject {
 
     // Connection state below is used only on the main thread.
     private var activeBase: String?
+    private var lastUploadBase: String?
+    private var authRevokedForUploads = false
+    private var authSatisfiedStudioKey: String?
+    private var forceFullProbe = true
+    private var fastPathPending = false
+    private var connectedStudioKey: String = ""
     private var knownAddresses: [String] = []
     private var lastTargetHost: String?
+    private var lastNetworkSignature: NetworkPathSignature?
     private var connectionAttempt = 0
     private var failedAttempts = 0
     private var reconnectWork: DispatchWorkItem?
@@ -267,21 +173,39 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     private let lock = NSLock()
 
     override init() {
+        if let existingId = UserDefaults.standard.string(forKey: Self.instanceIdStorageKey), !existingId.isEmpty {
+            instanceId = existingId
+        } else {
+            let created = UUID().uuidString.lowercased()
+            UserDefaults.standard.set(created, forKey: Self.instanceIdStorageKey)
+            instanceId = created
+        }
         super.init()
         if let stored = UserDefaults.standard.dictionary(forKey: Self.trustedCertsStorageKey) as? [String: String] {
             trustedLocalCerts = stored
         }
-        // Strictly ephemeral session so auth cookies and cached responses never persist to disk.
-        let config = URLSessionConfiguration.ephemeral
-        config.httpCookieAcceptPolicy = .always
-        config.httpShouldSetCookies = true
-        config.timeoutIntervalForRequest = 20
-        urlSession = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+        // Strictly ephemeral sessions so auth cookies and cached responses never persist to disk.
+        let controlConfig = URLSessionConfiguration.ephemeral
+        controlConfig.httpCookieAcceptPolicy = .always
+        controlConfig.httpShouldSetCookies = true
+        controlConfig.httpMaximumConnectionsPerHost = 4
+        controlConfig.timeoutIntervalForRequest = 15
+        urlSession = URLSession(configuration: controlConfig, delegate: self, delegateQueue: nil)
+
+        let uploadConfig = URLSessionConfiguration.ephemeral
+        uploadConfig.httpCookieAcceptPolicy = .always
+        uploadConfig.httpShouldSetCookies = true
+        uploadConfig.httpCookieStorage = controlConfig.httpCookieStorage
+        uploadConfig.httpMaximumConnectionsPerHost = 2
+        uploadConfig.timeoutIntervalForRequest = 30
+        uploadConfig.timeoutIntervalForResource = 180
+        uploadURLSession = URLSession(configuration: uploadConfig, delegate: self, delegateQueue: nil)
 
         trustedKeys = UserDefaults.standard.dictionary(forKey: Self.trustedKeysStorageKey) as? [String: String] ?? [:]
         knownAddresses = UserDefaults.standard.stringArray(forKey: Self.addressesStorageKey) ?? []
+        connectedStudioKey = UserDefaults.standard.string(forKey: Self.connectedStudioKeyStorageKey) ?? ""
 
-        uploads = UploadQueue(directory: UploadQueue.defaultDirectory(), urlSession: urlSession)
+        uploads = UploadQueue(directory: UploadQueue.defaultDirectory(), urlSession: uploadURLSession)
         uploads.destination = { [weak self] item in self?.uploadDestination(for: item) ?? .hold(nil) }
         uploads.onUploaded = { [weak self] item in
             guard let self else { return }
@@ -298,11 +222,21 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             }
 
         uploads.onSignInNeeded = { [weak self] in
-            guard let self, self.isConnected else { return }
-            self.connectionLost()
+            guard let self, self.studioReady || self.isConnected else { return }
+            self.authSatisfiedStudioKey = nil
+            self.authRevokedForUploads = true
+            self.forceFullProbe = true
+            self.connectionLost(preserveStudioReady: false)
         }
 
-        pathMonitor.pathUpdateHandler = { [weak self] _ in self?.networkChanged() }
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            let signature = NetworkPathSignature(path: path)
+            let changed = NetworkPathSignature.hasMeaningfulChange(from: self.lastNetworkSignature, to: signature)
+            self.lastNetworkSignature = signature
+            guard changed else { return }
+            self.networkChanged()
+        }
         pathMonitor.start(queue: .main)
     }
 
@@ -329,20 +263,76 @@ final class OrbitSyncManager: NSObject, ObservableObject {
 
     /// Percent-encode a single session path segment while rejecting traversal/slashes.
     static func encodedSessionPathSegment(_ raw: String) -> String? {
-        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty,
-              cleaned != ".",
-              cleaned != "..",
-              !cleaned.contains("/"),
-              !cleaned.contains("\\") else {
-            return nil
-        }
-        var allowed = CharacterSet.urlPathAllowed
-        allowed.remove(charactersIn: "/?#%")
-        return cleaned.addingPercentEncoding(withAllowedCharacters: allowed)
+        ConnectionValidation.encodedSessionPathSegment(raw)
     }
 
-    // MARK: - Certificate Trust Management (TOFU for local LAN Studio servers)
+    // MARK: - Certificate Trust Management (TOFU & QR Public-Key Pinning for local LAN Studio servers)
+
+    /// Pre-trust a Studio public key (`pk`) scanned from Studio's QR code for the given local LAN hosts,
+    /// so no second TOFU certificate modal appears and pairing survives USB-C/Wi-Fi certificate reissues.
+    func trustPublicKeyFromQR(_ rawPK: String, hosts: [String]) {
+        guard case .valid(let normalizedPK) = ConnectionValidation.validateCertPin(rawPK) else { return }
+        lock.lock()
+        for rawHost in hosts {
+            let cleanHost = Self.normalizedHost(rawHost)
+            guard !cleanHost.isEmpty, Self.isLocalLANHost(cleanHost) else { continue }
+            if trustedKeys[cleanHost] != normalizedPK {
+                trustedLocalCerts.removeValue(forKey: cleanHost)
+                seenKeys.removeValue(forKey: cleanHost)
+            }
+            trustedKeys[cleanHost] = normalizedPK
+        }
+        let keysSnapshot = trustedKeys
+        let certsSnapshot = trustedLocalCerts
+        lock.unlock()
+
+        UserDefaults.standard.set(keysSnapshot, forKey: Self.trustedKeysStorageKey)
+        UserDefaults.standard.set(certsSnapshot, forKey: Self.trustedCertsStorageKey)
+        pendingCertTrust = nil
+    }
+
+    /// True if this Studio public key is already trusted by the user.
+    func isTrustedStudioKey(_ rawPK: String) -> Bool {
+        guard case .valid(let normalizedPK) = ConnectionValidation.validateCertPin(rawPK) else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        return trustedKeys.values.contains(normalizedPK)
+    }
+
+    /// Merge validated QR primary and alternate addresses into `knownAddresses` immediately.
+    func mergeKnownAddressesFromQR(primary: String, alternates: [String], publicKeySHA256: String?) {
+        let qrBases = KnownAddressesPolicy.merge([[primary], alternates])
+        guard !qrBases.isEmpty else { return }
+        if let pk = publicKeySHA256, !connectedStudioKey.isEmpty, pk != connectedStudioKey {
+            // Switching to a different Studio via QR: start fresh with this Studio's addresses.
+            setKnownAddresses(qrBases)
+        } else {
+            setKnownAddresses(KnownAddressesPolicy.merge([qrBases, knownAddresses]))
+        }
+    }
+
+    /// If a Bonjour-discovered server advertises a public key matching an already-trusted Studio,
+    /// merge its URL into `knownAddresses` without bypassing TLS verification.
+    func mergeDiscoveredServersIfTrusted(_ servers: [DiscoveredStudioServer]) {
+        let activeKey = connectedStudioKey.isEmpty ? studioKey(host: currentStudioHost) : connectedStudioKey
+        var additions: [String] = []
+        for server in servers {
+            guard let pk = server.publicKeySHA256, isTrustedStudioKey(pk) else { continue }
+            if !activeKey.isEmpty && pk != activeKey { continue }
+            if let valid = ConnectionValidation.validatedLocalHTTPSBaseURL(server.urlString) {
+                additions.append(valid)
+            }
+            if let localHost = server.localHostname,
+               let localURL = ConnectionValidation.validatedLocalHTTPSBaseURL("https://\(localHost):\(server.port)") {
+                additions.append(localURL)
+            }
+        }
+        guard !additions.isEmpty else { return }
+        let merged = KnownAddressesPolicy.merge([knownAddresses, additions])
+        if merged != knownAddresses {
+            setKnownAddresses(merged)
+        }
+    }
 
     func approvePendingCertificate() {
         guard let pending = pendingCertTrust else { return }
@@ -392,12 +382,32 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         UserDefaults.standard.set(keys, forKey: Self.trustedKeysStorageKey)
 
         // Stop talking to it now, and make the next connection check the certificate again.
+        if let key, connectedStudioKey == key {
+            setConnectedStudioKey("")
+        }
+        if let key, authSatisfiedStudioKey == key {
+            authSatisfiedStudioKey = nil
+        }
+        stagedPairCode = nil
+        authRevokedForUploads = true
+        lastUploadBase = nil
+        forceFullProbe = true
         if wantsConnection, hosts.contains(currentStudioHost) {
             disconnect()
             statusMessage = "Studio is no longer trusted. Disconnected."
         }
         uploads.resume(restart: true)
+        resetSessionsAndCookies()
+    }
+
+    private func resetSessionsAndCookies() {
+        if let storage = urlSession.configuration.httpCookieStorage {
+            for cookie in storage.cookies ?? [] {
+                storage.deleteCookie(cookie)
+            }
+        }
         urlSession.reset {}
+        uploadURLSession.reset {}
     }
 
     /// True when the user already approved this Studio's key, under this address or another one.
@@ -427,6 +437,13 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         lock.lock()
         seenKeys[host.lowercased()] = key
         lock.unlock()
+    }
+
+    /// The Studio key seen during an accepted TLS handshake in this app session (never falls back to unverified config).
+    private func seenKey(host: String) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return seenKeys[host.lowercased()] ?? ""
     }
 
     /// The Studio key for an address: from this run's connection, else the one the user approved earlier.
@@ -492,6 +509,19 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         pendingToken = (token, host, keep)
     }
 
+    /// Stage a single-use QR pairing code ONLY alongside a validated 64-hex Studio public key `pk`.
+    /// It is redeemed strictly after TLS verifies the server's leaf public key equals `pk`.
+    func stagePairCode(_ rawCode: String, expectedPublicKeySHA256 rawPK: String, keep: Bool) {
+        guard let validCode = ConnectionValidation.validatePairCode(rawCode),
+              case .valid(let normalizedPK) = ConnectionValidation.validateCertPin(rawPK) else {
+            stagedPairCode = nil
+            return
+        }
+        stagedPairCode = StagedPairCode(code: validCode, expectedPublicKeySHA256: normalizedPK, keep: keep)
+        authSatisfiedStudioKey = nil
+        forceFullProbe = true
+    }
+
     /// The typed token is for the address it was typed for, or for the same Mac answering on another address.
     private func takePendingToken(host: String, studio: String) -> (token: String, keep: Bool)? {
         guard let staged = pendingToken else { return nil }
@@ -511,12 +541,21 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         let studio = studioIdentity(host: host)
         TokenStore.delete(studio: studio)
         if tokenStudio == studio { (apiToken, keepToken) = ("", false) }
+        if authSatisfiedStudioKey == studio { authSatisfiedStudioKey = nil }
+        stagedPairCode = nil
+        authRevokedForUploads = true
+        lastUploadBase = nil
+        forceFullProbe = true
         savedTokenRevision += 1
-        guard wantsConnection, studioIdentity(host: currentStudioHost) == studio else { return }
+        guard wantsConnection, studioIdentity(host: currentStudioHost) == studio else {
+            uploads.resume(restart: true)
+            return
+        }
         let neededToken = authRequired
         disconnect()
         // The sign-in cookie would let this iPhone back in without the token.
-        urlSession.reset {}
+        resetSessionsAndCookies()
+        uploads.resume(restart: true)
         authRequired = neededToken
         statusMessage = "Signed out. Saved token removed."
     }
@@ -595,10 +634,22 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         // Never store or send a token when Studio does not ask for one.
         guard needsAuth else {
             _ = takePendingToken(host: host, studio: studio)
+            stagedPairCode = nil
             if tokenStudio == studio {
                 (apiToken, tokenStudio, keepToken) = ("", "", false)
             }
             completion(.ok)
+            return
+        }
+        // Single-use QR pairing code exchange: ONLY after TLS handshake verified leaf public key == expectedPK.
+        if let staged = stagedPairCode {
+            stagedPairCode = nil
+            let verifiedKey = seenKey(host: host)
+            guard !verifiedKey.isEmpty, verifiedKey == staged.expectedPublicKeySHA256 else {
+                completion(.denied("Studio public key did not match the scanned QR code. Pairing cancelled."))
+                return
+            }
+            redeemPairCode(staged, base: base, studio: studio, completion: completion)
             return
         }
         if let staged = takePendingToken(host: host, studio: studio) {
@@ -650,6 +701,70 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         }.resume()
     }
 
+    /// Redeem a single-use QR pairing code for a per-device token after TLS verified Studio's public key.
+    private func redeemPairCode(
+        _ staged: StagedPairCode,
+        base: String,
+        studio: String,
+        completion: @escaping (AuthResult) -> Void
+    ) {
+        guard let url = URL(string: "\(base)/api/auth/pair-exchange") else {
+            completion(.denied("Invalid pairing URL"))
+            return
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 10
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "code": staged.code,
+            "device_name": UIDevice.current.name,
+        ])
+        urlSession.dataTask(with: request) { [weak self] data, response, error in
+            let status = (response as? HTTPURLResponse)?.statusCode
+            switch status {
+            case 200:
+                let obj = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                let rawDeviceToken = (obj?["device_token"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let okFlag = (obj?["ok"] as? Bool) ?? true
+                guard okFlag, !rawDeviceToken.isEmpty else {
+                    completion(.needsToken(SignInRequest(
+                        studio: studio,
+                        message: "Pairing code expired — re-scan Studio's QR code or enter API token"
+                    )))
+                    return
+                }
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.apiToken = rawDeviceToken
+                    self.tokenStudio = studio
+                    self.keepToken = staged.keep
+                    if staged.keep {
+                        TokenStore.save(rawDeviceToken, studio: studio)
+                    } else {
+                        TokenStore.delete(studio: studio)
+                    }
+                    self.savedTokenRevision += 1
+                    completion(.ok)
+                }
+            case 400, 401, 403, 410:
+                completion(.needsToken(SignInRequest(
+                    studio: studio,
+                    message: "Pairing code expired — re-scan Studio's QR code or enter API token"
+                )))
+            case 404:
+                // Older Studio without /api/auth/pair-exchange: fall back to standard token sign-in.
+                completion(.needsToken(SignInRequest(
+                    studio: studio,
+                    message: "This Studio is protected by an API token."
+                )))
+            default:
+                completion(.unreachable("Pairing error: \(error?.localizedDescription ?? "Studio had a problem")"))
+            }
+        }.resume()
+    }
+
     // MARK: - Connection (main thread)
 
     private func allowTrustPrompt(for base: String) {
@@ -681,14 +796,26 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             stopConnecting("Invalid TLS pin (\(hexCount)/64 hex chars). Clear Advanced → TLS Certificate Pin (API tokens go in API Token).")
             return
         }
-        if !knownAddresses.contains(base) {
-            // A Studio we have not met at this address: don't mix it up with another Mac's addresses.
-            setKnownAddresses([])
+        let host = Self.normalizedHost(ofURL: base) ?? ""
+        let targetKey = studioKey(host: host)
+        let preserved = KnownAddressesPolicy.addressesForConnect(
+            targetBase: base,
+            targetKey: targetKey,
+            connectedStudioKey: connectedStudioKey,
+            existingAddresses: knownAddresses
+        )
+        if preserved != knownAddresses {
+            setKnownAddresses(preserved)
         }
-        let host = Self.normalizedHost(ofURL: base)
         if let staged = pendingToken, staged.host != host { pendingToken = nil }
-        if host != lastTargetHost { authRequired = false }
+        if let staged = stagedPairCode, targetKey != staged.expectedPublicKeySHA256 {
+            stagedPairCode = nil
+        }
+        if host != lastTargetHost && (targetKey.isEmpty || targetKey != connectedStudioKey) {
+            authRequired = false
+        }
         lastTargetHost = host
+        forceFullProbe = true
         retryActionAfterTrust = { [weak self] in
             self?.connectToHub(resolution: self?.lastReportedResolution)
         }
@@ -708,6 +835,10 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         UserDefaults.standard.set(false, forKey: Self.autoConnectStorageKey)
         closeSocket()
         pendingToken = nil
+        stagedPairCode = nil
+        authSatisfiedStudioKey = nil
+        lastUploadBase = nil
+        forceFullProbe = true
         authRequired = false
         studioReady = false
         needsProject = false
@@ -751,12 +882,13 @@ final class OrbitSyncManager: NSObject, ObservableObject {
 
     /// Check a connection that may have died silently, e.g. because the USB-C cable was unplugged.
     private func verifyConnection() {
-        let task = wsTask
+        guard let task = wsTask, isConnected else { return }
         let askedAt = Date()
         sendPing()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+        sendNativePing(on: task)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) { [weak self] in
             guard let self, self.wsTask === task, self.isConnected, self.lastMessageAt < askedAt else { return }
-            self.connectionLost()
+            self.connectionLost(preserveStudioReady: true)
         }
     }
 
@@ -769,11 +901,14 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         isConnected = false
         liveViewEnabled = false
         liveFrameInFlight = false
+        fastPathPending = false
     }
 
-    private func connectionLost(reason: String? = nil) {
+    private func connectionLost(reason: String? = nil, preserveStudioReady: Bool = false) {
         closeSocket()
-        studioReady = false
+        if !preserveStudioReady {
+            studioReady = false
+        }
         guard wantsConnection, pendingCertTrust == nil else { return }
         let delay = Self.reconnectDelays[min(failedAttempts, Self.reconnectDelays.count - 1)]
         failedAttempts += 1
@@ -798,6 +933,19 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         statusMessage = message
     }
 
+    private func setConnectedStudioKey(_ key: String) {
+        connectedStudioKey = key
+        UserDefaults.standard.set(key, forKey: Self.connectedStudioKeyStorageKey)
+    }
+
+    private func resumeUploadsForActiveBase(_ base: String, forceRestart: Bool = false) {
+        let switchedBase = lastUploadBase != nil && lastUploadBase != base
+        let shouldRestart = forceRestart || authRevokedForUploads || switchedBase
+        lastUploadBase = base
+        authRevokedForUploads = false
+        uploads.resume(restart: shouldRestart)
+    }
+
     private func startAttempt() {
         closeSocket()
         guard wantsConnection, pendingCertTrust == nil, let primary = validatedHTTPSBaseURL() else { return }
@@ -805,8 +953,16 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         fatalTLSError = nil
         lock.unlock()
         let attempt = connectionAttempt
-        var bases = [primary]
-        bases += knownAddresses.filter { $0 != primary }
+        var bases: [String] = []
+        if let active = activeBase, !active.isEmpty, active == primary || knownAddresses.contains(active) {
+            bases.append(active)
+        }
+        if !bases.contains(primary) {
+            bases.append(primary)
+        }
+        for addr in knownAddresses where !bases.contains(addr) {
+            bases.append(addr)
+        }
 
         // Try every known address at once (Wi-Fi, USB-C, .local) and use the first that answers.
         var remaining = bases.count
@@ -820,7 +976,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
                     remaining -= 1
                     if let needsAuth {
                         settled = true
-                        self.openSession(base: base, needsAuth: needsAuth, attempt: attempt)
+                        self.handleProbeSuccess(base: base, needsAuth: needsAuth, attempt: attempt)
                     } else {
                         if let errorMessage, !errorMessage.isEmpty {
                             if base == primary {
@@ -835,7 +991,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
                                 self.stopConnecting(fatal)
                                 return
                             }
-                            self.connectionLost(reason: primaryError ?? anyError)
+                            self.connectionLost(reason: primaryError ?? anyError, preserveStudioReady: false)
                         }
                     }
                 }
@@ -843,18 +999,72 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         }
     }
 
+    private func handleProbeSuccess(base: String, needsAuth: Bool, attempt: Int) {
+        let host = Self.normalizedHost(ofURL: base) ?? ""
+        let verifiedKey = seenKey(host: host)
+        var studioSwitched = false
+        if !verifiedKey.isEmpty {
+            if !connectedStudioKey.isEmpty && connectedStudioKey != verifiedKey {
+                studioSwitched = true
+                authSatisfiedStudioKey = nil
+                forceFullProbe = true
+            }
+            let updatedAddresses = KnownAddressesPolicy.addressesAfterVerifiedConnect(
+                verifiedBase: base,
+                verifiedKey: verifiedKey,
+                previousStudioKey: connectedStudioKey,
+                existingAddresses: knownAddresses
+            )
+            if updatedAddresses != knownAddresses {
+                setKnownAddresses(updatedAddresses)
+            }
+            if connectedStudioKey != verifiedKey {
+                setConnectedStudioKey(verifiedKey)
+            }
+        }
+
+        let studio = studioIdentity(host: host)
+        let authAlreadySatisfied = !needsAuth || (authSatisfiedStudioKey == studio && !token(forHost: host).isEmpty)
+        if !studioSwitched,
+           !forceFullProbe,
+           pendingToken == nil,
+           stagedPairCode == nil,
+           activeBase != nil,
+           authAlreadySatisfied,
+           let encodedSession = Self.encodedSessionPathSegment(sessionId) {
+            // Fast-path mid-session reconnect: jump straight to WebSocket without 4-step HTTP waterfall.
+            authRequired = needsAuth
+            fastPathPending = true
+            openSocket(base: base, session: encodedSession)
+            return
+        }
+
+        openSession(base: base, needsAuth: needsAuth, attempt: attempt)
+    }
+
     private func openSession(base: String, needsAuth: Bool, attempt: Int) {
         authRequired = needsAuth
+        let host = Self.normalizedHost(ofURL: base) ?? ""
+        let studio = studioIdentity(host: host)
         authenticate(base: base, needsAuth: needsAuth) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self, self.connectionAttempt == attempt else { return }
                 switch result {
-                case .ok: self.joinOpenProject(base: base, attempt: attempt)
+                case .ok:
+                    self.authSatisfiedStudioKey = studio
+                    self.forceFullProbe = false
+                    self.joinOpenProject(base: base, attempt: attempt)
                 case .needsToken(let request):
+                    self.authSatisfiedStudioKey = nil
+                    self.authRevokedForUploads = true
+                    self.uploads.resume(restart: true)
                     self.stopConnecting("Not signed in to Studio")
                     self.signInRequest = request
-                case .denied(let message): self.stopConnecting(message)
-                case .unreachable(let message): self.connectionLost(reason: message)
+                case .denied(let message):
+                    self.authSatisfiedStudioKey = nil
+                    self.stopConnecting(message)
+                case .unreachable(let message):
+                    self.connectionLost(reason: message, preserveStudioReady: false)
                 }
             }
         }
@@ -875,6 +1085,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
                 case 200:
                     self.activeBase = base
                     self.studioReady = true
+                    self.resumeUploadsForActiveBase(base)
                     if let id = reply?["id"] as? String {
                         self.setProject(id)
                         self.checkScanThenOpenSocket(base: base, attempt: attempt)
@@ -882,12 +1093,18 @@ final class OrbitSyncManager: NSObject, ObservableObject {
                         self.waitForProject(base: base, attempt: attempt)
                     }
                 case 404: // Studio from before projects: stay with the scan from the QR code
+                    self.activeBase = base
+                    self.studioReady = true
+                    self.resumeUploadsForActiveBase(base)
                     self.checkScanThenOpenSocket(base: base, attempt: attempt)
                 case 401, 403:
-                    self.connectionLost(reason: "Studio refused session (HTTP \(status ?? 401))")
+                    self.authSatisfiedStudioKey = nil
+                    self.authRevokedForUploads = true
+                    self.forceFullProbe = true
+                    self.connectionLost(reason: "Studio refused session (HTTP \(status ?? 401))", preserveStudioReady: false)
                 default:
                     let reason = error?.localizedDescription ?? status.map { "Studio returned HTTP \($0)" }
-                    self.connectionLost(reason: reason)
+                    self.connectionLost(reason: reason, preserveStudioReady: false)
                 }
             }
         }.resume()
@@ -937,6 +1154,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     /// The app opened, started or deleted a project itself: join what is open now without waiting for a retry.
     func rejoin() {
         guard wantsConnection else { return }
+        forceFullProbe = true
         failedAttempts = 0
         startAttempt()
     }
@@ -978,10 +1196,13 @@ final class OrbitSyncManager: NSObject, ObservableObject {
                 case 200: self.openSocket(base: base, session: session)
                 case 404: self.waitForProject(base: base, attempt: attempt)
                 case 401, 403:
-                    self.connectionLost(reason: "Studio refused session (HTTP \(status ?? 401))")
+                    self.authSatisfiedStudioKey = nil
+                    self.authRevokedForUploads = true
+                    self.forceFullProbe = true
+                    self.connectionLost(reason: "Studio refused session (HTTP \(status ?? 401))", preserveStudioReady: false)
                 default:
                     let reason = error?.localizedDescription ?? status.map { "Studio returned HTTP \($0)" }
-                    self.connectionLost(reason: reason)
+                    self.connectionLost(reason: reason, preserveStudioReady: false)
                 }
             }
         }.resume()
@@ -991,7 +1212,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         // Strictly wss:// (never cleartext ws://)
         let devName = UIDevice.current.name.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "iPhone"
         let wsBase = "wss://" + base.dropFirst("https://".count)
-        guard let url = URL(string: "\(wsBase)/ws/\(session)?role=single&device_name=\(devName)") else {
+        guard let url = URL(string: "\(wsBase)/ws/\(session)?role=single&device_name=\(devName)&instance_id=\(instanceId)") else {
             stopConnecting("Invalid WebSocket URL")
             return
         }
@@ -1011,6 +1232,8 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     /// Called only once the connection is really open.
     fileprivate func socketOpened(_ task: URLSessionWebSocketTask) {
         guard task === wsTask else { return }
+        fastPathPending = false
+        forceFullProbe = false
         isConnected = true
         studioReady = true
         needsProject = false
@@ -1020,17 +1243,20 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         studioSupportsLiveView = false
         studioScanName = nil
         statusMessage = "Connected · Syncing clock…"
-        sendJSON(["type": "hello", "supports_live_view": true])
+        sendJSON(["type": "hello", "supports_live_view": true, "instance_id": instanceId])
         sendStatus(resolution: lastReportedResolution)
         runClockSyncBurst()
-        uploads.resume(restart: true)
+        if let base = activeBase {
+            resumeUploadsForActiveBase(base)
+        }
 
-        let timer = Timer(timeInterval: 3, repeats: true) { [weak self] _ in
-            guard let self, self.isConnected else { return }
-            if Date().timeIntervalSince(self.lastMessageAt) > 15 {
-                self.connectionLost()
+        let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
+            guard let self, self.isConnected, let activeTask = self.wsTask else { return }
+            if Date().timeIntervalSince(self.lastMessageAt) > 25 {
+                self.connectionLost(preserveStudioReady: true)
             } else {
                 self.sendPing()
+                self.sendNativePing(on: activeTask)
             }
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -1041,6 +1267,73 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         sendJSON(["type": "clock_ping", "t0": Date().timeIntervalSince1970 * 1000.0])
     }
 
+    private func sendNativePing(on task: URLSessionWebSocketTask) {
+        task.sendPing { [weak self] error in
+            DispatchQueue.main.async {
+                guard let self, self.wsTask === task else { return }
+                if error == nil {
+                    self.lastMessageAt = Date()
+                }
+            }
+        }
+    }
+
+    fileprivate func handleSocketClose(task: URLSessionWebSocketTask, closeCode: URLSessionWebSocketTask.CloseCode) {
+        if closeCode.rawValue == 4000, task !== wsTask {
+            // Superseded socket intentionally closed by Studio when replaced by a newer socket from this device.
+            return
+        }
+        guard task === wsTask else { return }
+        if closeCode == .policyViolation {
+            handlePolicyViolationClose()
+            return
+        }
+        if fastPathPending {
+            handleFastPathFallback()
+            return
+        }
+        connectionLost(preserveStudioReady: true)
+    }
+
+    fileprivate func handleSocketComplete(task: URLSessionWebSocketTask, error: Error?) {
+        if task.closeCode.rawValue == 4000, task !== wsTask {
+            return
+        }
+        guard task === wsTask else { return }
+        if task.closeCode == .policyViolation {
+            handlePolicyViolationClose()
+            return
+        }
+        if fastPathPending {
+            handleFastPathFallback()
+            return
+        }
+        if let error, (error as? URLError)?.code == .cancelled {
+            return
+        }
+        connectionLost(preserveStudioReady: true)
+    }
+
+    private func handlePolicyViolationClose() {
+        // Close code 1008: stale session or rejected auth — clear session and fall back to full probe/auth.
+        if !sessionId.isEmpty {
+            sessionId = ""
+            onProjectChange?("")
+        }
+        authSatisfiedStudioKey = nil
+        forceFullProbe = true
+        fastPathPending = false
+        connectionLost(preserveStudioReady: false)
+    }
+
+    private func handleFastPathFallback() {
+        fastPathPending = false
+        forceFullProbe = true
+        authSatisfiedStudioKey = nil
+        failedAttempts = 0
+        startAttempt()
+    }
+
     private func setKnownAddresses(_ addresses: [String]) {
         knownAddresses = addresses
         UserDefaults.standard.set(addresses, forKey: Self.addressesStorageKey)
@@ -1048,21 +1341,23 @@ final class OrbitSyncManager: NSObject, ObservableObject {
 
     /// Studio told us every address it can be reached on. Keep only valid local HTTPS ones.
     private func learnAddresses(_ raw: [String]) {
-        let valid = raw.prefix(8).compactMap { PairingPayload.parse($0)?.hubBaseURL }
+        let valid = Array(raw.prefix(8))
         // Keep earlier addresses too: the USB-C one is needed again when the cable goes back in.
-        let others = [validatedHTTPSBaseURL(), activeBase].compactMap { $0 } + knownAddresses
-        var merged: [String] = []
-        for address in valid + others where !merged.contains(address) {
-            merged.append(address)
-        }
-        setKnownAddresses(Array(merged.prefix(8)))
+        let others = [validatedHTTPSBaseURL(), activeBase].compactMap { $0 }
+        setKnownAddresses(KnownAddressesPolicy.merge([valid, others, knownAddresses], maxCount: 8))
     }
 
     // MARK: - Live View
 
-    /// Send a small preview picture. Skipped while the previous one is still being sent, so it never builds up a delay.
+    /// Send a small preview picture. Skipped while the previous one is still being sent, while uploads are
+    /// active, or when round-trip latency is elevated so live view never starves control or upload traffic.
     func sendLiveFrame(_ jpeg: Data) {
-        guard isConnected, liveViewEnabled, !liveFrameInFlight, let task = wsTask else { return }
+        guard isConnected,
+              liveViewEnabled,
+              !liveFrameInFlight,
+              !uploads.isSending,
+              rttMs <= 250,
+              let task = wsTask else { return }
         liveFrameInFlight = true
         task.send(.data(jpeg)) { [weak self] _ in
             DispatchQueue.main.async {
@@ -1246,7 +1541,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     /// Called on the upload queue's thread.
     private func uploadDestination(for item: PendingUpload) -> UploadQueue.Destination {
         DispatchQueue.main.sync {
-            guard isConnected, let base = activeBase else { return .hold("Waiting for Studio") }
+            guard studioReady, let base = activeBase else { return .hold("Waiting for Studio") }
             let host = currentStudioHost
             guard CaptureTarget.isSameStudio(
                 itemKey: item.studioKey, itemHost: item.studioHost, key: studioKey(host: host), host: host
@@ -1340,9 +1635,19 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     }
 
     private func sendJSON(_ dict: [String: Any]) {
-        guard let data = try? JSONSerialization.data(withJSONObject: dict),
+        guard let task = wsTask,
+              let data = try? JSONSerialization.data(withJSONObject: dict),
               let text = String(data: data, encoding: .utf8) else { return }
-        wsTask?.send(.string(text)) { _ in }
+        task.send(.string(text)) { [weak self] error in
+            guard let error else { return }
+            if (error as? URLError)?.code == .cancelled { return }
+            let nsErr = error as NSError
+            if nsErr.domain == NSPOSIXErrorDomain && nsErr.code == Int(ECANCELED) { return }
+            DispatchQueue.main.async {
+                guard let self, self.wsTask === task else { return }
+                self.connectionLost(preserveStudioReady: true)
+            }
+        }
     }
 
     private func receive(on task: URLSessionWebSocketTask) {
@@ -1355,10 +1660,9 @@ final class OrbitSyncManager: NSObject, ObservableObject {
                 }
                 if case .string(let text) = message { self.handleMessage(text) }
                 self.receive(on: task)
-            case .failure:
+            case .failure(let error):
                 DispatchQueue.main.async {
-                    guard self.wsTask === task else { return }
-                    self.connectionLost()
+                    self.handleSocketComplete(task: task, error: error)
                 }
             }
         }
@@ -1443,81 +1747,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     /// Returns true ONLY for exact `localhost`, valid `.local` mDNS hostnames, or parsed RFC 1918 / loopback /
     /// link-local / RFC 4193 IPv4 & IPv6 literals — zero string-prefix matching on DNS hostnames.
     static func isLocalLANHost(_ host: String) -> Bool {
-        var clean = host
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        if clean.hasPrefix("[") && clean.hasSuffix("]") {
-            clean = String(clean.dropFirst().dropLast())
-        }
-        if clean.hasSuffix(".") {
-            clean = String(clean.dropLast())
-        }
-        guard !clean.isEmpty else { return false }
-
-        if clean == "localhost" {
-            return true
-        }
-
-        if clean.hasSuffix(".local") {
-            let prefix = clean.dropLast(".local".count)
-            guard !prefix.isEmpty,
-                  !prefix.hasPrefix("."),
-                  !prefix.hasSuffix("."),
-                  !prefix.contains("..") else {
-                return false
-            }
-            let validChars = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789-.")
-            return prefix.unicodeScalars.allSatisfy { validChars.contains($0) }
-        }
-
-        if let ipv4 = IPv4Address(clean) {
-            return isLocalIPv4Bytes(ipv4.rawValue)
-        }
-
-        let ipv6Candidate: String
-        if let pct = clean.firstIndex(of: "%") {
-            ipv6Candidate = String(clean[..<pct])
-        } else {
-            ipv6Candidate = clean
-        }
-
-        if let ipv6 = IPv6Address(ipv6Candidate) {
-            let bytes = [UInt8](ipv6.rawValue)
-            guard bytes.count == 16 else { return false }
-
-            // Loopback ::1
-            if bytes[0..<15].allSatisfy({ $0 == 0 }) && bytes[15] == 1 {
-                return true
-            }
-            // Unique Local Address fc00::/7
-            if (bytes[0] & 0xFE) == 0xFC {
-                return true
-            }
-            // Link-Local fe80::/10
-            if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 {
-                return true
-            }
-            // IPv4-mapped IPv6 ::ffff:a.b.c.d
-            if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xFF && bytes[11] == 0xFF {
-                return isLocalIPv4Bytes(Data(bytes[12..<16]))
-            }
-            return false
-        }
-
-        return false
-    }
-
-    private static func isLocalIPv4Bytes(_ raw: Data) -> Bool {
-        let bytes = [UInt8](raw)
-        guard bytes.count == 4 else { return false }
-        let b0 = bytes[0]
-        let b1 = bytes[1]
-        if b0 == 127 { return true }                          // Loopback (/8)
-        if b0 == 10 { return true }                           // RFC 1918 private (/8)
-        if b0 == 172 && (16...31).contains(b1) { return true } // RFC 1918 private (/12)
-        if b0 == 192 && b1 == 168 { return true }             // RFC 1918 private (/16)
-        if b0 == 169 && b1 == 254 { return true }             // Link-local (/16)
-        return false
+        ConnectionValidation.isLocalLANHost(host)
     }
 
     static func normalizedPin(_ raw: String) -> String {
@@ -1547,6 +1777,24 @@ extension OrbitSyncManager: URLSessionWebSocketDelegate {
         didOpenWithProtocol protocol: String?
     ) {
         DispatchQueue.main.async { self.socketOpened(webSocketTask) }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        webSocketTask: URLSessionWebSocketTask,
+        didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
+        reason: Data?
+    ) {
+        DispatchQueue.main.async {
+            self.handleSocketClose(task: webSocketTask, closeCode: closeCode)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let wsTask = task as? URLSessionWebSocketTask else { return }
+        DispatchQueue.main.async {
+            self.handleSocketComplete(task: wsTask, error: error)
+        }
     }
 
     /// Strict local-network TLS trust:

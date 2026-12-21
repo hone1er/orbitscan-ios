@@ -103,10 +103,12 @@ final class StudioStore: ObservableObject {
     }
 
     /// Photos can arrive several times a second. Load once things have settled for a moment.
+    /// During an active turntable auto-scan, debounce to 2.0s so heavy session JSON reloads don't contend with 48MP uploads.
     private func refreshSoon() {
         guard refreshWork == nil else { return }
+        let delay: Duration = (autoScan?.isActive == true) ? .seconds(2) : .milliseconds(500)
         refreshWork = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(500))
+            try? await Task.sleep(for: delay)
             self?.refreshWork = nil
             await self?.loadProject()
         }

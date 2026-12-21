@@ -9,6 +9,32 @@ struct DiscoveredStudioServer: Identifiable, Equatable {
     let host: String
     let port: Int
     let serviceType: String
+    let publicKeySHA256: String?
+    let authRequired: Bool?
+    let version: String?
+    let localHostname: String?
+
+    init(
+        id: String,
+        name: String,
+        host: String,
+        port: Int,
+        serviceType: String,
+        publicKeySHA256: String? = nil,
+        authRequired: Bool? = nil,
+        version: String? = nil,
+        localHostname: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.host = host
+        self.port = port
+        self.serviceType = serviceType
+        self.publicKeySHA256 = publicKeySHA256
+        self.authRequired = authRequired
+        self.version = version
+        self.localHostname = localHostname
+    }
 
     var urlString: String {
         let formattedHost = host.contains(":") ? "[\(host)]" : host
@@ -43,7 +69,8 @@ final class StudioDiscoveryManager: ObservableObject {
         for serviceType in serviceTypes {
             let params = NWParameters()
             params.includePeerToPeer = false
-            let descriptor = NWBrowser.Descriptor.bonjour(type: serviceType, domain: "local.")
+            // Request TXT records so `_orbitscan._tcp` metadata (`host`, `pk`, `auth`, `ver`, `proto`) is populated.
+            let descriptor = NWBrowser.Descriptor.bonjourWithTXTRecord(type: serviceType, domain: "local.")
             let browser = NWBrowser(for: descriptor, using: params)
 
             browser.stateUpdateHandler = { [weak self] state in
@@ -97,40 +124,92 @@ final class StudioDiscoveryManager: ObservableObject {
                 continue
             }
 
+            let txtMeta: BonjourTXTMeta
+            if case .bonjour(let txtRecord) = result.metadata {
+                txtMeta = ConnectionValidation.parseBonjourTXTRecord(txtRecord.dictionary)
+            } else {
+                txtMeta = BonjourTXTMeta(host: nil, publicKeySHA256: nil, authRequired: nil, version: nil, proto: nil)
+            }
+
+            // Reject non-HTTPS advertisements if `proto` is explicitly provided.
+            if let proto = txtMeta.proto, proto != "https" {
+                continue
+            }
+
             let key = "\(name)|\(type)"
-            resolveEndpoint(result.endpoint, key: key, name: name, serviceType: type)
+            resolveEndpoint(
+                result.endpoint,
+                key: key,
+                name: name,
+                serviceType: type,
+                txtMeta: txtMeta,
+                preferIPv4: true
+            )
         }
     }
 
-    private func resolveEndpoint(_ endpoint: NWEndpoint, key: String, name: String, serviceType: String) {
+    private func resolveEndpoint(
+        _ endpoint: NWEndpoint,
+        key: String,
+        name: String,
+        serviceType: String,
+        txtMeta: BonjourTXTMeta,
+        preferIPv4: Bool
+    ) {
         activeProbes[key]?.cancel()
 
         let params = NWParameters.tcp
         params.includePeerToPeer = false
+        if preferIPv4, let ipOptions = params.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options {
+            ipOptions.version = .v4
+        }
         let conn = NWConnection(to: endpoint, using: params)
         activeProbes[key] = conn
 
         conn.stateUpdateHandler = { [weak self] state in
-            guard let self = self else { return }
+            guard let self = self, self.activeProbes[key] === conn else { return }
             switch state {
             case .ready:
                 if let remote = conn.currentPath?.remoteEndpoint,
                    case let .hostPort(host, port) = remote {
                     let cleanHost = Self.cleanHostString(host)
                     let resolvedPort = Int(port.rawValue)
-                    let server = DiscoveredStudioServer(
-                        id: key,
-                        name: name,
-                        host: cleanHost,
-                        port: resolvedPort > 0 ? resolvedPort : 8443,
-                        serviceType: serviceType
-                    )
-                    self.upsertServer(server)
+                    if let preferredHost = ConnectionValidation.choosePreferredDiscoveredHost(
+                        resolvedHost: cleanHost,
+                        txtHost: txtMeta.host
+                    ) {
+                        let server = DiscoveredStudioServer(
+                            id: key,
+                            name: name,
+                            host: preferredHost,
+                            port: resolvedPort > 0 ? resolvedPort : 8443,
+                            serviceType: serviceType,
+                            publicKeySHA256: txtMeta.publicKeySHA256,
+                            authRequired: txtMeta.authRequired,
+                            version: txtMeta.version,
+                            localHostname: txtMeta.host
+                        )
+                        self.upsertServer(server)
+                    }
                 }
                 conn.cancel()
                 self.activeProbes.removeValue(forKey: key)
 
-            case .failed, .cancelled:
+            case .failed:
+                conn.cancel()
+                self.activeProbes.removeValue(forKey: key)
+                if preferIPv4 {
+                    self.resolveEndpoint(
+                        endpoint,
+                        key: key,
+                        name: name,
+                        serviceType: serviceType,
+                        txtMeta: txtMeta,
+                        preferIPv4: false
+                    )
+                }
+
+            case .cancelled:
                 self.activeProbes.removeValue(forKey: key)
 
             default:
@@ -140,11 +219,22 @@ final class StudioDiscoveryManager: ObservableObject {
 
         conn.start(queue: queue)
 
-        // Ensure short-lived probe timeout so failed resolutions don't linger
-        queue.asyncAfter(deadline: .now() + 3.0) { [weak self] in
-            guard let self = self, let existing = self.activeProbes[key] else { return }
+        // Ensure short-lived probe timeout so failed resolutions don't linger; fall back from IPv4-only to any IP.
+        let timeout: TimeInterval = preferIPv4 ? 1.5 : 2.5
+        queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
+            guard let self = self, let existing = self.activeProbes[key], existing === conn else { return }
             existing.cancel()
             self.activeProbes.removeValue(forKey: key)
+            if preferIPv4 {
+                self.resolveEndpoint(
+                    endpoint,
+                    key: key,
+                    name: name,
+                    serviceType: serviceType,
+                    txtMeta: txtMeta,
+                    preferIPv4: false
+                )
+            }
         }
     }
 
@@ -172,7 +262,7 @@ final class StudioDiscoveryManager: ObservableObject {
         @unknown default:
             raw = host.debugDescription
         }
-        // Strip interface scope suffix like %en0
+        // Strip interface scope suffix like %en0 (bare fe80:: link-local results are then filtered out).
         if let pct = raw.firstIndex(of: "%") {
             return String(raw[..<pct])
         }

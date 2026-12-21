@@ -114,9 +114,23 @@ struct ConnectionSheetView: View {
                             } label: {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(server.name)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundColor(.primary)
+                                        HStack(spacing: 6) {
+                                            Text(server.name)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundColor(.primary)
+                                            if let pk = server.publicKeySHA256, sync.isTrustedStudioKey(pk) {
+                                                Image(systemName: "checkmark.shield.fill")
+                                                    .font(.caption)
+                                                    .foregroundColor(.green)
+                                                    .accessibilityLabel("Trusted Studio")
+                                            }
+                                            if server.authRequired == true {
+                                                Image(systemName: "lock.fill")
+                                                    .font(.caption2)
+                                                    .foregroundColor(.secondary)
+                                                    .accessibilityLabel("Requires API token")
+                                            }
+                                        }
                                         Text("\(server.urlString) · \(server.serviceType)")
                                             .font(.caption.monospaced())
                                             .foregroundColor(.secondary)
@@ -237,6 +251,9 @@ struct ConnectionSheetView: View {
             .onAppear {
                 showAdvancedPin = !link.certPin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 discovery.startBrowsing()
+            }
+            .onChange(of: discovery.servers, initial: true) { _, servers in
+                sync.mergeDiscoveredServersIfTrusted(servers)
             }
             .onChange(of: savedTokenKey, initial: true) { hasSavedToken = sync.hasSavedToken(forURL: link.hubURL) }
             .onDisappear {
@@ -361,5 +378,182 @@ struct ConnectionSheetView: View {
         sync.runClockSyncBurst()
         // The burst takes a little over half a second.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { isSyncingClock = false }
+    }
+}
+
+/// Explicit confirmation sheet shown after scanning a QR code before switching Studio hosts,
+/// trusting Studio's public key, or redeeming a single-use 1-scan pairing code.
+struct StudioPairingConfirmSheetView: View {
+    let payload: PairingPayload
+    let currentHubURL: String
+    let currentCertPin: String
+    let onConfirm: (_ keepSignIn: Bool) -> Void
+    let onCancel: () -> Void
+
+    @AppStorage("orbitscan.staySignedIn") private var staySignedIn = false
+
+    private var isHostChange: Bool {
+        let cur = currentHubURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !cur.isEmpty && cur != payload.hubBaseURL.lowercased()
+    }
+
+    private var isPinChange: Bool {
+        guard payload.publicKeySHA256 == nil,
+              let newPin = payload.certPinSHA256, !newPin.isEmpty else { return false }
+        let curPin = OrbitSyncManager.normalizedPin(currentCertPin)
+        return !curPin.isEmpty && curPin != newPin
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    HStack(spacing: 12) {
+                        Image(systemName: payload.hasVerifiedPublicKey ? "checkmark.shield.fill" : "qrcode.viewfinder")
+                            .font(.system(size: 34))
+                            .foregroundColor(payload.hasVerifiedPublicKey ? .green : .cyan)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(payload.hasPairCode ? "One-Scan Studio Pairing" : "Confirm Studio Pairing")
+                                .font(.headline)
+                            Text(
+                                payload.hasVerifiedPublicKey
+                                    ? "Studio identity key is verified by this QR code"
+                                    : "Review the scanned local server before connecting"
+                            )
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        }
+                    }
+
+                    if payload.hasVerifiedPublicKey || payload.hasPairCode {
+                        VStack(alignment: .leading, spacing: 8) {
+                            if payload.hasVerifiedPublicKey {
+                                Label(
+                                    "Verified Studio Public Key — skips extra certificate prompt and survives Wi-Fi / USB-C switches",
+                                    systemImage: "checkmark.shield.fill"
+                                )
+                                .font(.footnote.weight(.medium))
+                                .foregroundColor(.green)
+                            }
+                            if payload.hasPairCode {
+                                Label(
+                                    "One-scan sign-in included — redeems only after TLS verifies Studio's key",
+                                    systemImage: "key.fill"
+                                )
+                                .font(.footnote.weight(.medium))
+                                .foregroundColor(.cyan)
+                            }
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.green.opacity(0.12))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10)
+                                .stroke(Color.green.opacity(0.4), lineWidth: 1)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        LabeledContent("Studio Hub", value: payload.hubBaseURL)
+
+                        if !payload.alternateBaseURLs.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Alternate Local Addresses")
+                                    .font(.caption.bold())
+                                    .foregroundColor(.secondary)
+                                ForEach(payload.alternateBaseURLs, id: \.self) { alt in
+                                    Text(alt)
+                                        .font(.system(.caption2, design: .monospaced))
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                        }
+
+                        if let pk = payload.formattedPublicKey {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Verified Studio Public Key (SHA-256)")
+                                    .font(.caption.bold())
+                                    .foregroundColor(.green)
+                                Text(pk)
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .textSelection(.enabled)
+                                    .padding(8)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Color.white.opacity(0.06))
+                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                            }
+                        } else if let pin = payload.formattedPin {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Embedded TLS SHA-256 Pin")
+                                    .font(.caption.bold())
+                                    .foregroundColor(.orange)
+                                Text(pin)
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .textSelection(.enabled)
+                                    .padding(8)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Color.white.opacity(0.06))
+                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                            }
+                        }
+                    }
+                    .padding(12)
+                    .background(Color.white.opacity(0.04))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+
+                    if payload.hasPairCode {
+                        Toggle("Stay signed in on this iPhone", isOn: $staySignedIn)
+                            .font(.subheadline)
+                            .padding(12)
+                            .background(Color.white.opacity(0.04))
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                    }
+
+                    if isHostChange {
+                        Label(
+                            "This QR code switches from \(currentHubURL) to \(payload.hubBaseURL).",
+                            systemImage: "exclamationmark.shield"
+                        )
+                        .font(.footnote)
+                        .foregroundColor(.orange)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.orange.opacity(0.14))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+
+                    if isPinChange {
+                        Label(
+                            "This QR code replaces your previously configured TLS certificate pin.",
+                            systemImage: "exclamationmark.triangle.fill"
+                        )
+                        .font(.footnote)
+                        .foregroundColor(.red)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.red.opacity(0.14))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+
+                    HStack(spacing: 12) {
+                        Button("Cancel", role: .cancel, action: onCancel)
+                            .buttonStyle(.bordered)
+                            .frame(maxWidth: .infinity)
+
+                        Button(payload.hasPairCode ? "Pair & Connect" : "Apply & Connect") {
+                            onConfirm(staySignedIn)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.cyan)
+                        .frame(maxWidth: .infinity)
+                    }
+                }
+                .padding()
+            }
+            .navigationTitle("Confirm QR Pairing")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+        .presentationDetents([.medium, .large])
     }
 }

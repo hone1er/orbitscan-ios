@@ -219,6 +219,7 @@ private struct StudioSheets: ViewModifier {
                     payload: payload,
                     currentHubURL: link.hubURL,
                     currentCertPin: link.certPin,
+                    existingTrustedKey: link.sync.trustedPublicKey(forHost: URL(string: payload.hubBaseURL)?.host ?? ""),
                     onConfirm: { keep in link.pair(payload, keepSignIn: keep) },
                     onCancel: { link.dismissSheet() }
                 )

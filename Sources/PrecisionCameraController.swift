@@ -26,6 +26,7 @@ struct MotionTelemetry: Equatable {
     var pitchDeg: Double = 0
     var rollDeg: Double = 0
     var yawDeg: Double = 0
+    var cameraAzimuthDeg: Double = 0
     var tiltElevationDeg: Int = 0
     /// How the phone is held, as the rear camera's turn angle. Only for the level on screen: Studio gets the raw values.
     var uprightAngle: Int = 90
@@ -47,6 +48,7 @@ struct MotionTelemetry: Equatable {
             "pitch_deg": round(pitchDeg * 100) / 100,
             "roll_deg": round(rollDeg * 100) / 100,
             "yaw_deg": round(yawDeg * 100) / 100,
+            "camera_azimuth_deg": round(cameraAzimuthDeg * 100) / 100,
             "tilt_elevation_deg": tiltElevationDeg,
         ]
     }
@@ -286,6 +288,13 @@ final class PrecisionCameraController: NSObject, ObservableObject {
             let g = dm.gravity
             let elev = Int(round(asin(min(1.0, max(0.0, abs(g.z)))) * 180.0 / .pi))
             let radToDeg = 180.0 / Double.pi
+            let r = dm.attitude.rotationMatrix
+            let sign = (self.activeLens == .front) ? 1.0 : -1.0
+            let camX = sign * r.m13
+            let camY = sign * r.m23
+            let az = hypot(camX, camY) >= 0.08
+                ? (atan2(camY, camX) * radToDeg + 360.0).truncatingRemainder(dividingBy: 360.0)
+                : self.motion.cameraAzimuthDeg
             self.motion = MotionTelemetry(
                 gravityX: g.x,
                 gravityY: g.y,
@@ -293,6 +302,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
                 pitchDeg: dm.attitude.pitch * radToDeg,
                 rollDeg: dm.attitude.roll * radToDeg,
                 yawDeg: dm.attitude.yaw * radToDeg,
+                cameraAzimuthDeg: az,
                 tiltElevationDeg: elev,
                 uprightAngle: Horizon.uprightAngle(
                     cameraAngle: Double(self.captureRotationAngle), isFront: self.activeLens == .front
@@ -1065,15 +1075,17 @@ final class PrecisionCameraController: NSObject, ObservableObject {
     func captureFullResolutionPhoto(
         shotId: String? = nil,
         started: (() -> Void)? = nil,
+        exposed: (() -> Void)? = nil,
         completion: @escaping (_ shotId: String?, _ payload: CapturedPhotoPayload?) -> Void
     ) {
-        takePhoto(shotId: shotId, inBracket: false, started: started, completion: completion)
+        takePhoto(shotId: shotId, inBracket: false, started: started, exposed: exposed, completion: completion)
     }
 
     private func takePhoto(
         shotId: String?,
         inBracket: Bool,
         started: (() -> Void)?,
+        exposed: (() -> Void)? = nil,
         completion: @escaping (_ shotId: String?, _ payload: CapturedPhotoPayload?) -> Void
     ) {
         let snapshot = CaptureSnapshot(
@@ -1094,9 +1106,12 @@ final class PrecisionCameraController: NSObject, ObservableObject {
             self.publishPipelineState()
         }
 
-        sessionQueue.async {
+        let waitForFocus = (shotId != nil && !inBracket && !focusLocked)
+        let focusDeadline = Date().addingTimeInterval(0.35)
+
+        func proceed() {
             let refusal = self.startPhoto(
-                shotId: shotId, inBracket: inBracket, snapshot: snapshot, started: started, completion: completion
+                shotId: shotId, inBracket: inBracket, snapshot: snapshot, started: started, exposed: exposed, completion: completion
             )
             DispatchQueue.main.async {
                 if let refusal { self.lastStatus = refusal }
@@ -1105,6 +1120,16 @@ final class PrecisionCameraController: NSObject, ObservableObject {
             }
             if refusal != nil { completion(nil, nil) }
         }
+
+        func waitAndProceed() {
+            if waitForFocus, let dev = self.activeDevice, dev.isAdjustingFocus, Date() < focusDeadline {
+                self.sessionQueue.asyncAfter(deadline: .now() + 0.025) { waitAndProceed() }
+                return
+            }
+            proceed()
+        }
+
+        sessionQueue.async { waitAndProceed() }
     }
 
     /// Runs on sessionQueue. Returns why the camera cannot take the photo, or nil when it is taking it.
@@ -1113,6 +1138,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         inBracket: Bool,
         snapshot: CaptureSnapshot,
         started: (() -> Void)?,
+        exposed: (() -> Void)? = nil,
         completion: @escaping (_ shotId: String?, _ payload: CapturedPhotoPayload?) -> Void
     ) -> String? {
         // capturePhoto(with:delegate:) throws when the camera is paused or interrupted.
@@ -1136,7 +1162,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         let settings = makePhotoSettings()
         // Accept last: from here on the photo is taken, so only real photos use a number.
         let accepted = pipeline.accept(
-            photoID: settings.uniqueID, shotId: shotId, inBracket: inBracket, snapshot: snapshot
+            photoID: settings.uniqueID, shotId: shotId, inBracket: inBracket, snapshot: snapshot, onExposed: exposed
         ) { finished in
             if let problem = finished.problem {
                 DispatchQueue.main.async { self.lastStatus = problem }
@@ -1203,13 +1229,14 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         lensPositions: [Float] = [0.28, 0.48, 0.68],
         shotId: String? = nil,
         started: (() -> Void)? = nil,
+        exposed: (() -> Void)? = nil,
         completion: @escaping (_ shotId: String?, _ images: [Data]) -> Void
     ) {
         // Remote shots arrive on another queue. Start on main, so the bracket's state changes stay in order.
         guard Thread.isMainThread else {
             DispatchQueue.main.async {
                 self.captureFocusBracket(
-                    lensPositions: lensPositions, shotId: shotId, started: started, completion: completion
+                    lensPositions: lensPositions, shotId: shotId, started: started, exposed: exposed, completion: completion
                 )
             }
             return
@@ -1220,7 +1247,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
             return
         }
         guard let dev = activeDevice, dev.isLockingFocusWithCustomLensPositionSupported else {
-            captureFullResolutionPhoto(shotId: shotId, started: started) { name, payload in
+            captureFullResolutionPhoto(shotId: shotId, started: started, exposed: exposed) { name, payload in
                 completion(name, payload.map { [$0.imageData] } ?? [])
             }
             return
@@ -1228,7 +1255,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         let reserved = pipeline.reserveForBracket { [weak self] in
             DispatchQueue.main.async {
                 self?.runFocusBracket(
-                    on: dev, lensPositions: lensPositions, shotId: shotId, started: started, completion: completion
+                    on: dev, lensPositions: lensPositions, shotId: shotId, started: started, exposed: exposed, completion: completion
                 )
             }
         }
@@ -1247,6 +1274,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         lensPositions: [Float],
         shotId: String?,
         started: (() -> Void)?,
+        exposed: (() -> Void)? = nil,
         completion: @escaping (_ shotId: String?, _ images: [Data]) -> Void
     ) {
         sessionQueue.async { self.bracketRotationAngle = nil }
@@ -1284,10 +1312,16 @@ final class PrecisionCameraController: NSObject, ObservableObject {
                 focused = true
                 // 120 ms optical voice-coil settle before firing 48MP shutter
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                    self.takePhoto(shotId: name, inBracket: true, started: {
-                        if !hasStarted { started?() }
-                        hasStarted = true
-                    }) { planeName, payload in
+                    let isFinalPlane = (idx == lensPositions.count - 1)
+                    self.takePhoto(
+                        shotId: name,
+                        inBracket: true,
+                        started: {
+                            if !hasStarted { started?() }
+                            hasStarted = true
+                        },
+                        exposed: isFinalPlane ? exposed : nil
+                    ) { planeName, payload in
                         DispatchQueue.main.async {
                             if let data = payload?.imageData {
                                 captured.append(data)

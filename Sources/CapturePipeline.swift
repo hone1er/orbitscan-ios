@@ -44,6 +44,7 @@ final class CapturePipeline<Snapshot> {
         /// Order of acceptance. Later photos wait behind earlier ones in the camera.
         let order: Int
         let snapshot: Snapshot
+        var onExposed: (() -> Void)?
         let completion: (Finished) -> Void
         var parts = CaptureParts()
         var deadline: DispatchTime
@@ -88,6 +89,7 @@ final class CapturePipeline<Snapshot> {
         shotId: String? = nil,
         inBracket: Bool = false,
         snapshot: Snapshot,
+        onExposed: (() -> Void)? = nil,
         completion: @escaping (Finished) -> Void
     ) -> Result<String, Refusal> {
         let result: Result<String, Refusal> = lock.withLock {
@@ -103,6 +105,7 @@ final class CapturePipeline<Snapshot> {
                 number: number,
                 order: acceptedCount,
                 snapshot: snapshot,
+                onExposed: onExposed,
                 completion: completion,
                 deadline: .now() + captureTimeout
             )
@@ -124,8 +127,16 @@ final class CapturePipeline<Snapshot> {
 
     /// The sensor is done with this photo, so the next one can be taken while this one is saved.
     func markExposureComplete(photoID: Int64) {
+        let exposedCallback: (() -> Void)? = lock.withLock {
+            guard var capture = inFlightCaptures[photoID] else { return nil }
+            let cb = capture.onExposed
+            capture.onExposed = nil
+            inFlightCaptures[photoID] = capture
+            return cb
+        }
         noteAnswer(photoID: photoID)
         releaseExposure(photoID: photoID)
+        exposedCallback?()
     }
 
     /// The camera answered about this photo, so give it, and the photos waiting behind it, the full time again.

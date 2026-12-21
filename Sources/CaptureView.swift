@@ -895,8 +895,12 @@ struct CaptureView: View {
 
     /// `shotId` is Studio's name for a remote shot. Photos taken here get the camera's next number.
     private func triggerShutterCapture(shotId: String?, skewMs: Double, target: CaptureTarget) {
+        let syncRef = sync
+        let onExposed: (() -> Void)? = shotId.map { remoteId in
+            { [weak syncRef] in syncRef?.sendShutterCaptured(shotId: remoteId) }
+        }
         if focusStackEnabled {
-            camera.captureFocusBracket(shotId: shotId, started: photoStarted) { name, imgs in
+            camera.captureFocusBracket(shotId: shotId, started: photoStarted, exposed: onExposed) { name, imgs in
                 guard let name, let first = imgs.first else {
                     photoNotTaken()
                     return
@@ -913,7 +917,7 @@ struct CaptureView: View {
                 }
             }
         } else {
-            camera.captureFullResolutionPhoto(shotId: shotId, started: photoStarted) { name, payload in
+            camera.captureFullResolutionPhoto(shotId: shotId, started: photoStarted, exposed: onExposed) { name, payload in
                 guard let name, let payload else {
                     photoNotTaken()
                     return

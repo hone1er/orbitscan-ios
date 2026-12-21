@@ -168,4 +168,23 @@ let expectedNames: [String] = results.list.indices.map { (index: Int) -> String 
     String(format: "shot_%03d", index + 1)
 }
 check(names == expectedNames, "no number is skipped or used twice")
+
+// 8. onExposed fires once on exposure completion, BEFORE finish, and never twice
+results = Results()
+pipeline = CapturePipeline<String>()
+var exposedEvents: [String] = []
+let acceptExp = pipeline.accept(
+    photoID: 77,
+    shotId: "auto_r1_001",
+    snapshot: "press-77",
+    onExposed: { exposedEvents.append(results.list.isEmpty ? "before_finish" : "after_finish") },
+    completion: results.add
+)
+check((try? acceptExp.get()) == "auto_r1_001", "exposed test photo accepted")
+pipeline.markExposureComplete(photoID: 77)
+pipeline.markExposureComplete(photoID: 77)
+check(exposedEvents == ["before_finish"], "onExposed fires exactly once before finish")
+save(pipeline, 77)
+check(exposedEvents == ["before_finish"], "onExposed never fires again on finish")
+
 print("All capture pipeline checks passed")

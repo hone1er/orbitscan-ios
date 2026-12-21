@@ -445,6 +445,14 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     }
 
     /// The Studio key for an address: from this run's connection, else the one the user approved earlier.
+    func trustedPublicKey(forHost host: String) -> String? {
+        let name = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !name.isEmpty else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return trustedKeys[name]
+    }
+
     private func studioKey(host: String) -> String {
         lock.lock()
         defer { lock.unlock() }
@@ -1446,6 +1454,11 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     /// Ask Studio to schedule a synchronized shutter trigger (compatible with Manual Lazy Susan & AutoRig).
     func triggerCapture(leadMs: Int = 90) {
         sendJSON(["type": "trigger_capture", "lead_ms": leadMs])
+    }
+
+    /// Tell Studio that sensor exposure finished so the turntable can advance while the 48MP file uploads.
+    func sendShutterCaptured(shotId: String) {
+        sendJSON(["type": "shutter_captured", "pair_id": shotId])
     }
 
     /// The camera is on screen, so a photo asked for by Studio can be taken.

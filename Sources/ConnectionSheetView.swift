@@ -393,6 +393,7 @@ struct StudioPairingConfirmSheetView: View {
     let payload: PairingPayload
     let currentHubURL: String
     let currentCertPin: String
+    var existingTrustedKey: String? = nil
     let onConfirm: (_ keepSignIn: Bool) -> Void
     let onCancel: () -> Void
 
@@ -404,6 +405,11 @@ struct StudioPairingConfirmSheetView: View {
     }
 
     private var isPinChange: Bool {
+        if let newKey = payload.publicKeySHA256, !newKey.isEmpty,
+           let existing = existingTrustedKey, !existing.isEmpty,
+           existing != newKey {
+            return true
+        }
         guard payload.publicKeySHA256 == nil,
               let newPin = payload.certPinSHA256, !newPin.isEmpty else { return false }
         let curPin = OrbitSyncManager.normalizedPin(currentCertPin)
@@ -415,19 +421,21 @@ struct StudioPairingConfirmSheetView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     HStack(spacing: 12) {
-                        Image(systemName: payload.hasVerifiedPublicKey ? "checkmark.shield.fill" : "qrcode.viewfinder")
+                        Image(systemName: isPinChange ? "exclamationmark.shield.fill" : (payload.hasVerifiedPublicKey ? "checkmark.shield.fill" : "qrcode.viewfinder"))
                             .font(.system(size: 34))
-                            .foregroundColor(payload.hasVerifiedPublicKey ? .green : .cyan)
+                            .foregroundColor(isPinChange ? .red : (payload.hasVerifiedPublicKey ? .green : .cyan))
                         VStack(alignment: .leading, spacing: 2) {
                             Text(payload.hasPairCode ? "One-Scan Studio Pairing" : "Confirm Studio Pairing")
                                 .font(.headline)
                             Text(
-                                payload.hasVerifiedPublicKey
-                                    ? "Studio identity key is verified by this QR code"
-                                    : "Review the scanned local server before connecting"
+                                isPinChange
+                                    ? "Studio identity key changed — confirm before trusting"
+                                    : (payload.hasVerifiedPublicKey
+                                        ? "Studio identity key is verified by this QR code"
+                                        : "Review the scanned local server before connecting")
                             )
                             .font(.caption)
-                            .foregroundColor(.secondary)
+                            .foregroundColor(isPinChange ? .red : .secondary)
                         }
                     }
 
@@ -531,7 +539,7 @@ struct StudioPairingConfirmSheetView: View {
 
                     if isPinChange {
                         Label(
-                            "This QR code replaces your previously configured TLS certificate pin.",
+                            "This QR code replaces your previously trusted Studio identity key or TLS certificate pin. Only continue if you regenerated Studio's certificate.",
                             systemImage: "exclamationmark.triangle.fill"
                         )
                         .font(.footnote)

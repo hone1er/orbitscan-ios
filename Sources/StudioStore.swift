@@ -649,7 +649,8 @@ final class StudioStore: ObservableObject {
                 throw OrbitSyncManager.StudioError.refused(0, "No active project is open in Studio.")
             }
             let data = try await self.sync.request("POST", path + "/auto-scan/next-ring", timeout: 30)
-            if let state = AutoScanState(JSON(data: data)["auto_scan"]) {
+            let reply = JSON(data: data)
+            if let state = AutoScanState(reply["auto_scan"]) ?? AutoScanState(reply) {
                 self.applyAutoScanUpdate(state)
             }
         }
@@ -663,7 +664,8 @@ final class StudioStore: ObservableObject {
             }
             let body: [String: Any]? = autoReconstruct.map { ["auto_reconstruct": $0] }
             let data = try await self.sync.request("POST", path + "/auto-scan/finish", body: body, timeout: 30)
-            if let state = AutoScanState(JSON(data: data)["auto_scan"]) {
+            let reply = JSON(data: data)
+            if let state = AutoScanState(reply["auto_scan"]) ?? AutoScanState(reply) {
                 self.applyAutoScanUpdate(state)
             } else {
                 self.autoScan = nil
@@ -679,7 +681,8 @@ final class StudioStore: ObservableObject {
                 throw OrbitSyncManager.StudioError.refused(0, "No active project is open in Studio.")
             }
             let data = try await self.sync.request("POST", path + "/auto-scan/stop", timeout: 30)
-            if let state = AutoScanState(JSON(data: data)["auto_scan"]) {
+            let reply = JSON(data: data)
+            if let state = AutoScanState(reply["auto_scan"]) ?? AutoScanState(reply) {
                 self.applyAutoScanUpdate(state)
             } else {
                 self.autoScan = nil

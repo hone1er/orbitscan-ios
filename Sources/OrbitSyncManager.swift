@@ -121,7 +121,6 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     private static let addressesStorageKey = "org.orbitscan.ios.studioAddresses.v1"
     private static let connectedStudioKeyStorageKey = "org.orbitscan.ios.connectedStudioKey.v1"
     private static let autoConnectStorageKey = "org.orbitscan.ios.autoConnect.v1"
-    private static let reconnectDelays: [Double] = [0.3, 1, 2, 3, 5]
 
     private var _pinnedCertSHA256: String = ""
     /// Dedicated session for WebSocket and lightweight API control calls.
@@ -157,6 +156,11 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     private var reconnectWork: DispatchWorkItem?
     private var heartbeat: Timer?
     private var lastMessageAt = Date.distantPast
+    private var connectedAt: Date?
+    /// The connection being checked because it went quiet.
+    private weak var suspectTask: URLSessionWebSocketTask?
+    /// What happened to the connection lately, newest last, to find out why a scan was interrupted.
+    @Published private(set) var connectionLog: [String] = UserDefaults.standard.stringArray(forKey: "orbitscan.connectionLog") ?? []
     private var liveFrameInFlight = false
     private var announcedClockSync = false
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
@@ -576,7 +580,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         }
         let host = Self.normalizedHost(URLComponents(string: base)?.host ?? base)
         var request = URLRequest(url: url)
-        request.timeoutInterval = 5
+        request.timeoutInterval = LinkPolicy.probeTimeout
         urlSession.dataTask(with: request) { data, response, error in
             if let error {
                 completion(
@@ -845,6 +849,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     func appBecameActive() {
         endBackgroundTask()
         guard wantsConnection else { return }
+        noteConnection("App back on screen")
         if isConnected {
             verifyConnection()
         } else {
@@ -855,6 +860,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
 
     /// Ask iOS for a little more time to finish sending. Anything left is sent when the app is next opened.
     func appEnteredBackground() {
+        if wantsConnection { noteConnection("App left the screen or iPhone locked") }
         guard uploads.waitingCount > 0, backgroundTask == .invalid else { return }
         backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Send photos to Studio") { [weak self] in
             self?.endBackgroundTask()
@@ -869,6 +875,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
 
     private func networkChanged() {
         guard wantsConnection else { return }
+        noteConnection("iPhone's network changed")
         if isConnected {
             verifyConnection()
         } else if failedAttempts > 0 {
@@ -877,15 +884,51 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     }
 
     /// Check a connection that may have died silently, e.g. because the USB-C cable was unplugged.
+    /// It is replaced only when Studio can be reached again, so a short Wi-Fi stall does not end it.
     private func verifyConnection() {
-        guard let task = wsTask, isConnected else { return }
+        guard let task = wsTask, isConnected, suspectTask !== task else { return }
+        suspectTask = task
         let askedAt = Date()
         sendPing()
         sendNativePing(on: task)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) { [weak self] in
-            guard let self, self.wsTask === task, self.isConnected, self.lastMessageAt < askedAt else { return }
-            self.connectionLost(preserveStudioReady: true)
+        // On new connections: the ones kept open for reuse may have died together with this one.
+        urlSession.flush { [weak self] in
+            DispatchQueue.main.async { self?.askWhetherStudioAnswers(insteadOf: task, since: askedAt) }
         }
+    }
+
+    private func askWhetherStudioAnswers(insteadOf task: URLSessionWebSocketTask, since askedAt: Date) {
+        guard suspectTask === task else { return }
+        let bases = Set([activeBase, validatedHTTPSBaseURL()].compactMap { $0 } + knownAddresses)
+        var remaining = bases.count
+        var answered = false
+        for base in bases {
+            probe(base: base) { [weak self] needsAuth, _ in
+                DispatchQueue.main.async {
+                    guard let self, self.suspectTask === task, !answered else { return }
+                    remaining -= 1
+                    guard needsAuth != nil else {
+                        // Nothing answers. The heartbeat asks again.
+                        if remaining == 0 { self.suspectTask = nil }
+                        return
+                    }
+                    answered = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + LinkPolicy.answerGrace) { [weak self] in
+                        guard let self, self.suspectTask === task else { return }
+                        self.suspectTask = nil
+                        guard self.wsTask === task, self.isConnected, self.lastMessageAt < askedAt else { return }
+                        self.noteConnection("Connection was dead, Studio still answers")
+                        self.connectionLost(preserveStudioReady: true)
+                    }
+                }
+            }
+        }
+    }
+
+    private func noteConnection(_ event: String) {
+        let line = "\(Date().formatted(.dateTime.month().day().hour().minute().second())) \(event)"
+        connectionLog = Array((connectionLog + [line]).suffix(40))
+        UserDefaults.standard.set(connectionLog, forKey: "orbitscan.connectionLog")
     }
 
     private func closeSocket() {
@@ -894,6 +937,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         heartbeat?.invalidate()
         wsTask?.cancel(with: .goingAway, reason: nil)
         wsTask = nil
+        suspectTask = nil
         isConnected = false
         liveViewEnabled = false
         liveFrameInFlight = false
@@ -901,12 +945,21 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     }
 
     private func connectionLost(reason: String? = nil, preserveStudioReady: Bool = false) {
+        if isConnected || failedAttempts == 0 { noteConnection("Lost\(reason.map { ": \($0)" } ?? "")") }
         closeSocket()
         if !preserveStudioReady {
             studioReady = false
         }
         guard wantsConnection, pendingCertTrust == nil else { return }
-        let delay = Self.reconnectDelays[min(failedAttempts, Self.reconnectDelays.count - 1)]
+        if let connectedAt, LinkPolicy.wasTooShort(lasted: Date().timeIntervalSince(connectedAt)) {
+            failedAttempts = max(failedAttempts, 2)
+        }
+        if connectedAt != nil {
+            urlSession.flush {}
+            uploadURLSession.flush {}
+        }
+        connectedAt = nil
+        let delay = LinkPolicy.retryDelay(afterFailures: failedAttempts)
         failedAttempts += 1
         let waiting = uploads.waitingCount
         let detail = reason.flatMap { $0.isEmpty ? nil : $0 }
@@ -923,6 +976,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
 
     /// Stop trying: retrying cannot help until the user changes something.
     private func stopConnecting(_ message: String) {
+        noteConnection("Stopped: \(message)")
         closeSocket()
         studioReady = false
         wantsConnection = false
@@ -1235,6 +1289,8 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         needsProject = false
         failedAttempts = 0
         lastMessageAt = Date()
+        connectedAt = Date()
+        noteConnection("Connected")
         announcedClockSync = false
         studioSupportsLiveView = false
         studioScanName = nil
@@ -1246,14 +1302,17 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             resumeUploadsForActiveBase(base)
         }
 
-        let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: LinkPolicy.pingInterval, repeats: true) { [weak self] _ in
             guard let self, self.isConnected, let activeTask = self.wsTask else { return }
-            if Date().timeIntervalSince(self.lastMessageAt) > 25 {
-                self.connectionLost(preserveStudioReady: true)
-            } else {
-                self.sendPing()
-                self.sendNativePing(on: activeTask)
+            switch LinkPolicy.step(silentFor: Date().timeIntervalSince(self.lastMessageAt)) {
+            case .lost:
+                self.connectionLost(reason: "Studio did not answer for \(Int(LinkPolicy.deadAfter)) s", preserveStudioReady: true)
+                return
+            case .check: self.verifyConnection()
+            case .fine: break
             }
+            self.sendPing()
+            self.sendNativePing(on: activeTask)
         }
         RunLoop.main.add(timer, forMode: .common)
         heartbeat = timer
@@ -1312,10 +1371,8 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             handleFastPathFallback()
             return
         }
-        if let error, (error as? URLError)?.code == .cancelled {
-            return
-        }
-        connectionLost(preserveStudioReady: true)
+        // Also when iOS cancelled it. A connection the app closed itself is no longer `wsTask`, and never gets here.
+        connectionLost(reason: error?.localizedDescription, preserveStudioReady: true)
     }
 
     private func handlePolicyViolationClose() {

@@ -62,7 +62,7 @@ final class AppModel: ObservableObject {
         sync.$needsProject.removeDuplicates().filter { $0 }
             .sink { [weak self] _ in self?.path = [] }.store(in: &watchers)
         sync.$wantsConnection.combineLatest($cameraIsOpen, sync.uploads.$isSending, autoScanActive)
-            .map { wanted, camera, sending, scanning in scanning || (wanted && (camera || sending)) }
+            .map { wanted, camera, sending, scanning in scanning || camera || (wanted && sending) }
             .removeDuplicates()
             // The screen locking would stop the camera, or the sending, in the middle.
             .sink { UIApplication.shared.isIdleTimerDisabled = $0 }.store(in: &watchers)

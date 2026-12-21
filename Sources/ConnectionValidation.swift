@@ -243,6 +243,41 @@ struct PairingPayload: Identifiable, Equatable {
 
 /// Pure, comparable snapshot of the active network path used to ignore no-op `NWPathMonitor` callbacks
 /// (such as cellular band/RSSI fluctuations) during a scan.
+/// When to doubt a connection, when to give it up, and how soon to try again.
+///
+/// Silence alone does not mean it is lost: Wi-Fi can stall for many seconds and then carry on. But when Studio
+/// answers a new request while the old connection stays silent, the old one is dead and is replaced at once.
+enum LinkPolicy {
+    static let pingInterval = 2.0
+    /// At least two pings went unanswered.
+    static let suspectAfter = 5.0
+    /// Time for the old connection to speak up after Studio answered a new request.
+    static let answerGrace = 1.5
+    /// Given up even when nothing answers, so the user is told.
+    static let deadAfter = 25.0
+    static let probeTimeout = 3.0
+
+    enum Step: Equatable { case fine, check, lost }
+
+    static func step(silentFor seconds: Double) -> Step {
+        if seconds > deadAfter { return .lost }
+        return seconds >= suspectAfter ? .check : .fine
+    }
+
+    /// A connection that ends right away would otherwise be reopened in a tight loop.
+    static func wasTooShort(lasted seconds: Double) -> Bool { seconds < 5 }
+
+    /// Seconds before the next attempt. The first is immediate. After some minutes away from Studio, save battery.
+    static func retryDelay(afterFailures failures: Int) -> Double {
+        switch failures {
+        case ...0: return 0
+        case 1: return 0.3
+        case 2..<40: return 1
+        default: return 5
+        }
+    }
+}
+
 struct NetworkPathSignature: Equatable {
     enum Status: String, Equatable {
         case satisfied

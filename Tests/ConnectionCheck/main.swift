@@ -439,6 +439,18 @@ check(
     "post-TLS verification on different Studio replaces old addresses"
 )
 
+// MARK: Keeping and regaining the connection
+check(LinkPolicy.step(silentFor: 3) == .fine, "one late answer is not a problem")
+check(LinkPolicy.step(silentFor: 6) == .check, "a quiet connection is checked, not dropped")
+check(LinkPolicy.step(silentFor: 21) == .check, "a 21 s Wi-Fi stall alone does not end the connection")
+check(LinkPolicy.step(silentFor: 26) == .lost, "a connection silent for too long is given up")
+check(LinkPolicy.suspectAfter >= 2 * LinkPolicy.pingInterval, "two pings go unanswered before a connection is doubted")
+check(LinkPolicy.suspectAfter + LinkPolicy.pingInterval + LinkPolicy.answerGrace < 10, "a dead connection is noticed within 10 s")
+check(LinkPolicy.retryDelay(afterFailures: 0) == 0, "the first new attempt is immediate")
+check((1..<40).allSatisfy { LinkPolicy.retryDelay(afterFailures: $0) <= 1 }, "later attempts follow within a second")
+check(LinkPolicy.wasTooShort(lasted: 0.2) && !LinkPolicy.wasTooShort(lasted: 60), "a connection that ends at once is not reopened in a tight loop")
+check(LinkPolicy.retryDelay(afterFailures: 500) == 5, "after a long time away, attempts are rarer")
+
 if failures > 0 {
     print("\(failures) check(s) failed")
     exit(1)

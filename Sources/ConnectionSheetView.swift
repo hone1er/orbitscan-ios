@@ -217,6 +217,18 @@ struct ConnectionSheetView: View {
                         Text("Trusted Local Studio Certificates")
                     }
                 }
+
+                if !sync.connectionLog.isEmpty {
+                    Section {
+                        DisclosureGroup("Recent connection events") {
+                            ForEach(Array(sync.connectionLog.reversed().enumerated()), id: \.offset) { _, line in
+                                Text(line).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                            }
+                        }
+                    } footer: {
+                        Text("Shows why the connection to Studio ended. It stays on this iPhone.")
+                    }
+                }
             }
             .navigationTitle("Studio Connection")
             .navigationBarTitleDisplayMode(.inline)

@@ -121,7 +121,6 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     private static let addressesStorageKey = "org.orbitscan.ios.studioAddresses.v1"
     private static let connectedStudioKeyStorageKey = "org.orbitscan.ios.connectedStudioKey.v1"
     private static let autoConnectStorageKey = "org.orbitscan.ios.autoConnect.v1"
-    private static let instanceIdStorageKey = "org.orbitscan.ios.instanceId.v1"
     private static let reconnectDelays: [Double] = [0.3, 1, 2, 3, 5]
 
     private var _pinnedCertSHA256: String = ""
@@ -173,13 +172,8 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     private let lock = NSLock()
 
     override init() {
-        if let existingId = UserDefaults.standard.string(forKey: Self.instanceIdStorageKey), !existingId.isEmpty {
-            instanceId = existingId
-        } else {
-            let created = UUID().uuidString.lowercased()
-            UserDefaults.standard.set(created, forKey: Self.instanceIdStorageKey)
-            instanceId = created
-        }
+        // Ephemeral per-launch ID so backup restores never give two phones the same ID.
+        instanceId = UUID().uuidString.lowercased()
         super.init()
         if let stored = UserDefaults.standard.dictionary(forKey: Self.trustedCertsStorageKey) as? [String: String] {
             trustedLocalCerts = stored
@@ -256,7 +250,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         if let port = comps.port, !(1...65535).contains(port) {
             return nil
         }
-        let formattedHost = host.contains(":") ? "[\(host)]" : host
+        let formattedHost = ConnectionValidation.formatHostForURL(host)
         let portPart = comps.port.map { ":\($0)" } ?? ""
         return "https://\(formattedHost)\(portPart)"
     }
@@ -753,6 +747,8 @@ final class OrbitSyncManager: NSObject, ObservableObject {
                     studio: studio,
                     message: "Pairing code expired — re-scan Studio's QR code or enter API token"
                 )))
+            case 429:
+                completion(.denied("Too many pairing attempts. Wait a minute and try again."))
             case 404:
                 // Older Studio without /api/auth/pair-exchange: fall back to standard token sign-in.
                 completion(.needsToken(SignInRequest(
@@ -1284,6 +1280,10 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             return
         }
         guard task === wsTask else { return }
+        if closeCode.rawValue == 4000 {
+            stopConnecting("Disconnected: replaced by another connection. Tap Connect to reconnect.")
+            return
+        }
         if closeCode == .policyViolation {
             handlePolicyViolationClose()
             return
@@ -1300,6 +1300,10 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             return
         }
         guard task === wsTask else { return }
+        if task.closeCode.rawValue == 4000 {
+            stopConnecting("Disconnected: replaced by another connection. Tap Connect to reconnect.")
+            return
+        }
         if task.closeCode == .policyViolation {
             handlePolicyViolationClose()
             return

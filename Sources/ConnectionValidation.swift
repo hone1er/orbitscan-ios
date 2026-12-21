@@ -210,9 +210,10 @@ struct PairingPayload: Identifiable, Equatable {
             validatedSession = rawSess
         }
 
-        let formattedHost = host.contains(":") ? "[\(host)]" : host
+        let formattedHost = ConnectionValidation.formatHostForURL(host)
         let portPart = comps.port.map { ":\($0)" } ?? ""
         let normalizedBase = "https://\(formattedHost)\(portPart)"
+        let cleanHost = ConnectionValidation.normalizedHost(ofHubURL: normalizedBase) ?? host
 
         let validatedAlts = ConnectionValidation.validateAlternateBaseURLs(
             rawAlts,
@@ -230,7 +231,7 @@ struct PairingPayload: Identifiable, Equatable {
 
         return .valid(PairingPayload(
             hubBaseURL: normalizedBase,
-            host: host,
+            host: cleanHost,
             sessionId: validatedSession,
             certPinSHA256: validatedPin,
             publicKeySHA256: validatedPK,
@@ -372,6 +373,17 @@ enum KnownAddressesPolicy {
 /// Pure helpers for normalizing Studio connection inputs, guarding against pasted API tokens
 /// in the TLS certificate pin field, and turning network/TLS failures into actionable messages.
 enum ConnectionValidation {
+    static func formatHostForURL(_ rawHost: String) -> String {
+        var clean = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        while clean.hasPrefix("[") {
+            clean.removeFirst()
+        }
+        while clean.hasSuffix("]") {
+            clean.removeLast()
+        }
+        return clean.contains(":") ? "[\(clean)]" : clean
+    }
+
     static func formatSHA256(_ hex: String) -> String {
         stride(from: 0, to: hex.count, by: 2).compactMap { idx -> String? in
             let start = hex.index(hex.startIndex, offsetBy: idx)
@@ -438,7 +450,7 @@ enum ConnectionValidation {
         if let port = comps.port, !(1...65535).contains(port) {
             return nil
         }
-        let formattedHost = host.contains(":") ? "[\(host)]" : host
+        let formattedHost = formatHostForURL(host)
         let portPart = comps.port.map { ":\($0)" } ?? ""
         return "https://\(formattedHost)\(portPart)"
     }

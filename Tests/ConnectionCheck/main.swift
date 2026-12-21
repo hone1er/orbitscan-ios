@@ -299,6 +299,21 @@ if let payloadBadCharsPair = PairingPayload.parse("https://172.16.0.10:8443/phon
     check(false, "valid pk with invalid pair chars should drop pairCode")
 }
 
+// MARK: IPv6 ULA URL bracket normalization (no double brackets)
+let ipv6URL = "https://[fd00::1]:8443/phone?session=scan_v6#pk=\(validPK)&alt=https%3A%2F%2F%5Bfd00%3A%3A2%5D%3A8443"
+if let ipv6Payload = PairingPayload.parse(ipv6URL) {
+    check(ipv6Payload.hubBaseURL == "https://[fd00::1]:8443", "IPv6 QR does not double-bracket primary hubBaseURL")
+    check(URL(string: ipv6Payload.hubBaseURL) != nil, "IPv6 primary hubBaseURL is a valid URL")
+    check(ipv6Payload.host == "fd00::1", "IPv6 payload host is stored unbracketed")
+    check(ipv6Payload.alternateBaseURLs == ["https://[fd00::2]:8443"], "IPv6 alt URL does not double-bracket")
+    check(ipv6Payload.alternateBaseURLs.allSatisfy { URL(string: $0) != nil }, "IPv6 alt URLs parse cleanly")
+} else {
+    check(false, "IPv6 ULA QR payload should parse cleanly")
+}
+check(ConnectionValidation.formatHostForURL("[fd00::1]") == "[fd00::1]", "formatHostForURL strips existing brackets")
+check(ConnectionValidation.formatHostForURL("fd00::1") == "[fd00::1]", "formatHostForURL wraps bare IPv6")
+check(ConnectionValidation.formatHostForURL("172.16.0.10") == "172.16.0.10", "formatHostForURL leaves IPv4 unbracketed")
+
 // MARK: Link-local IPv6 filtering & Bonjour host selection
 check(ConnectionValidation.isBareLinkLocalIPv6("fe80::1"), "bare fe80::1 detected as unscoped link-local IPv6")
 check(ConnectionValidation.isBareLinkLocalIPv6("[FE80::1234:abcd:ef01:2345]"), "bracketed uppercase FE80:: detected as unscoped link-local IPv6")

@@ -118,12 +118,6 @@ struct ConnectionSheetView: View {
                                             Text(server.name)
                                                 .font(.subheadline.weight(.semibold))
                                                 .foregroundColor(.primary)
-                                            if let pk = server.publicKeySHA256, sync.isTrustedStudioKey(pk) {
-                                                Image(systemName: "checkmark.shield.fill")
-                                                    .font(.caption)
-                                                    .foregroundColor(.green)
-                                                    .accessibilityLabel("Trusted Studio")
-                                            }
                                             if server.authRequired == true {
                                                 Image(systemName: "lock.fill")
                                                     .font(.caption2)

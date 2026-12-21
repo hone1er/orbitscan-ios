@@ -37,7 +37,7 @@ struct DiscoveredStudioServer: Identifiable, Equatable {
     }
 
     var urlString: String {
-        let formattedHost = host.contains(":") ? "[\(host)]" : host
+        let formattedHost = ConnectionValidation.formatHostForURL(host)
         return "https://\(formattedHost):\(port)"
     }
 }

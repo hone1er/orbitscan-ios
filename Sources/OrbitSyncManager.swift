@@ -159,6 +159,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     private var connectedAt: Date?
     /// The connection being checked because it went quiet.
     private weak var suspectTask: URLSessionWebSocketTask?
+    private var consecutiveFastProjectSwitches = 0
     /// What happened to the connection lately, newest last, to find out why a scan was interrupted.
     @Published private(set) var connectionLog: [String] = UserDefaults.standard.stringArray(forKey: "orbitscan.connectionLog") ?? []
     private var liveFrameInFlight = false
@@ -968,19 +969,23 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             studioReady = false
         }
         guard wantsConnection, pendingCertTrust == nil else { return }
-        if !isNormalProjectSwitch, let connectedAt, LinkPolicy.wasTooShort(lasted: Date().timeIntervalSince(connectedAt)) {
-            failedAttempts = max(failedAttempts, 2)
-        }
+        let wasTooShort = connectedAt.map { LinkPolicy.wasTooShort(lasted: Date().timeIntervalSince($0)) } ?? false
         if connectedAt != nil {
             urlSession.flush {}
             uploadURLSession.flush {}
         }
         connectedAt = nil
-        let delay = isNormalProjectSwitch ? 0.1 : LinkPolicy.retryDelay(afterFailures: failedAttempts)
-        if !isNormalProjectSwitch { failedAttempts += 1 }
+        let plan = WebSocketCloseLog.reconnectPlan(
+            isNormalProjectSwitch: isNormalProjectSwitch,
+            wasTooShort: wasTooShort,
+            consecutiveFastSwitches: consecutiveFastProjectSwitches,
+            failedAttempts: failedAttempts
+        )
+        consecutiveFastProjectSwitches = plan.nextFastSwitches
+        failedAttempts = plan.nextFailedAttempts
         let waiting = uploads.waitingCount
         let detail = reason.flatMap { $0.isEmpty ? nil : $0 }
-        if isNormalProjectSwitch {
+        if plan.usedFastSwitch {
             statusMessage = "Switching project…"
         } else if waiting == 0 {
             statusMessage = detail.map { "Reconnecting… \($0)" } ?? "Reconnecting to Studio…"
@@ -990,12 +995,13 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         }
         let retry = DispatchWorkItem { [weak self] in self?.startAttempt() }
         reconnectWork = retry
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: retry)
+        DispatchQueue.main.asyncAfter(deadline: .now() + plan.delay, execute: retry)
     }
 
     /// Stop trying: retrying cannot help until the user changes something.
     private func stopConnecting(_ message: String) {
         noteConnection("Stopped: \(message)")
+        consecutiveFastProjectSwitches = 0
         closeSocket()
         studioReady = false
         wantsConnection = false
@@ -1411,8 +1417,9 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             return
         }
         // Also when iOS cancelled it. A connection the app closed itself is no longer `wsTask`, and never gets here.
+        let safeDetail = WebSocketCloseLog.sanitizedText(error?.localizedDescription, maxLen: 64) ?? entry.message
         connectionLost(
-            reason: entry.isNormalProjectSwitch ? nil : (error?.localizedDescription ?? entry.message),
+            reason: entry.isNormalProjectSwitch ? nil : safeDetail,
             preserveStudioReady: true,
             logEvent: entry.message,
             isNormalProjectSwitch: entry.isNormalProjectSwitch

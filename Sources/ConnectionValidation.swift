@@ -803,25 +803,84 @@ enum WebSocketCloseLog {
         let isNormalProjectSwitch: Bool
     }
 
-    /// Extracts a printable, bounded, secret-free close reason string from raw WebSocket close payload bytes.
-    static func sanitizedReason(_ raw: Data?) -> String? {
-        guard let raw, !raw.isEmpty,
-              var text = String(data: raw.prefix(120), encoding: .utf8) else {
-            return nil
-        }
-        text = text
+    struct ReconnectPlan: Equatable {
+        let delay: TimeInterval
+        let nextFastSwitches: Int
+        let nextFailedAttempts: Int
+        let usedFastSwitch: Bool
+    }
+
+    private static let forbiddenMarkers: [String] = [
+        "x-orbitscan-token",
+        "authorization",
+        "bearer ",
+        "token=",
+        "cookie",
+        "set-cookie",
+        "osd_",
+        "api_key",
+        "secret=",
+    ]
+
+    /// Strips CR/LF, bounds length, and rejects strings containing secret or auth-header markers.
+    static func sanitizedText(_ raw: String?, maxLen: Int = 80) -> String? {
+        guard let raw, maxLen > 0 else { return nil }
+        let cleaned = raw
             .replacingOccurrences(of: "\r", with: " ")
             .replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return nil }
-        let lower = text.lowercased()
-        if lower.contains("x-orbitscan-token")
-            || lower.contains("authorization")
-            || lower.contains("bearer ")
-            || lower.contains("token=") {
+        guard !cleaned.isEmpty else { return nil }
+        let lower = cleaned.lowercased()
+        if forbiddenMarkers.contains(where: { lower.contains($0) }) {
             return nil
         }
-        return String(text.prefix(80))
+        return String(cleaned.prefix(maxLen))
+    }
+
+    /// Extracts a printable, bounded, secret-free close reason string from raw WebSocket close payload bytes.
+    static func sanitizedReason(_ raw: Data?) -> String? {
+        guard let raw, !raw.isEmpty,
+              let text = String(data: raw.prefix(120), encoding: .utf8) else {
+            return nil
+        }
+        return sanitizedText(text, maxLen: 80)
+    }
+
+    /// Caps consecutive rapid `1001` project-switch retries so a draining or restarting server
+    /// cannot trigger an unbounded 0.1 s reconnect loop.
+    static func reconnectPlan(
+        isNormalProjectSwitch: Bool,
+        wasTooShort: Bool,
+        consecutiveFastSwitches: Int,
+        failedAttempts: Int
+    ) -> ReconnectPlan {
+        if isNormalProjectSwitch {
+            if !wasTooShort {
+                return ReconnectPlan(delay: 0.1, nextFastSwitches: 1, nextFailedAttempts: 0, usedFastSwitch: true)
+            }
+            if consecutiveFastSwitches < 2 {
+                return ReconnectPlan(
+                    delay: 0.1,
+                    nextFastSwitches: consecutiveFastSwitches + 1,
+                    nextFailedAttempts: failedAttempts,
+                    usedFastSwitch: true
+                )
+            }
+            let backedOffAttempts = max(failedAttempts, 2)
+            return ReconnectPlan(
+                delay: LinkPolicy.retryDelay(afterFailures: backedOffAttempts),
+                nextFastSwitches: consecutiveFastSwitches + 1,
+                nextFailedAttempts: backedOffAttempts + 1,
+                usedFastSwitch: false
+            )
+        }
+        let effectiveFailed = wasTooShort ? max(failedAttempts, 2) : failedAttempts
+        return ReconnectPlan(
+            delay: LinkPolicy.retryDelay(afterFailures: effectiveFailed),
+            nextFastSwitches: 0,
+            nextFailedAttempts: effectiveFailed + 1,
+            usedFastSwitch: false
+        )
     }
 
     /// Maps WebSocket close codes and fallback transport errors to clear, troubleshooting-friendly history entries.
@@ -838,7 +897,7 @@ enum WebSocketCloseLog {
                 || lowerReason.contains("going away") {
                 return Entry(message: "Switched project", isNormalProjectSwitch: true)
             }
-            return Entry(message: "Switched project (1001 · \(cleanReason!))", isNormalProjectSwitch: true)
+            return Entry(message: "Server going away (1001 · \(cleanReason!))", isNormalProjectSwitch: false)
         case 1000:
             return Entry(
                 message: cleanReason.map { "Closed normally (1000 · \($0))" } ?? "Closed normally (1000)",
@@ -865,9 +924,8 @@ enum WebSocketCloseLog {
                 isNormalProjectSwitch: false
             )
         case 0:
-            if let err = fallbackError?.trimmingCharacters(in: .whitespacesAndNewlines), !err.isEmpty {
-                let lowerErr = err.lowercased()
-                let clipped = String(err.prefix(64))
+            if let clipped = sanitizedText(fallbackError, maxLen: 64) {
+                let lowerErr = clipped.lowercased()
                 if lowerErr.contains("timed out") || lowerErr.contains("timeout") {
                     return Entry(message: "Idle or network timeout (\(clipped))", isNormalProjectSwitch: false)
                 }

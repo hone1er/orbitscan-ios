@@ -220,6 +220,33 @@ check(wait { retryQueue.retryingCount == 1 }, "transient server error surfaces r
 FakeStudio.reset()
 retryQueue.resume()
 check(wait { retryQueue.items.isEmpty && retryQueue.retryingCount == 0 }, "retryingCount clears once uploaded")
+
+// Cancelled/evicted in-flight upload completion never revives retryingCount or dead attempts
+FakeStudio.reset(fallback: .status(503))
+let evictInFlightRoot = FileManager.default.temporaryDirectory.appendingPathComponent("orbitscan-evict-inflight-\(UUID().uuidString)")
+let cap1Queue = UploadQueue(directory: evictInFlightRoot, urlSession: session, maxQueuedCount: 1, maxDiskBytes: 1024 * 1024)
+cap1Queue.destination = { item in
+    .send(URLRequest(url: URL(string: "https://studio.local/api/sessions/\(item.sessionId)/upload")!))
+}
+var firstSaved = false
+cap1Queue.add(
+    kind: .photo, shotId: "older_inflight", target: CaptureTarget(sessionId: "scan_a", studioKey: "mac-a", studioHost: "h"),
+    fields: ["pair_id": "older_inflight"],
+    attachments: [UploadAttachment(field: "file", filename: "a.heic", mimeType: "image/heic", data: Data("PHOTO-BYTES".utf8))]
+) { _ in firstSaved = true }
+check(wait { firstSaved }, "older capture queued for in-flight eviction test")
+var secondSaved = false
+cap1Queue.add(
+    kind: .photo, shotId: "newest_kept", target: CaptureTarget(sessionId: "scan_a", studioKey: "mac-a", studioHost: "h"),
+    fields: ["pair_id": "newest_kept"],
+    attachments: [UploadAttachment(field: "file", filename: "b.heic", mimeType: "image/heic", data: Data("PHOTO-BYTES".utf8))]
+) { _ in secondSaved = true }
+check(wait { secondSaved && cap1Queue.items.map(\.shotId) == ["newest_kept"] && cap1Queue.droppedCount == 1 },
+      "older item always evicts before newly added item even when in-flight")
+cap1Queue.cancelPending()
+check(wait { cap1Queue.items.isEmpty && cap1Queue.retryingCount == 0 },
+      "cancelled/evicted completions never re-insert dead attempts")
+try? FileManager.default.removeItem(at: evictInFlightRoot)
 try? FileManager.default.removeItem(at: retryRoot)
 
 // 7. If the photo can't be saved, the caller is told

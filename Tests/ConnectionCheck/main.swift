@@ -460,6 +460,21 @@ let switchWithReason = WebSocketCloseLog.describe(closeCode: 1001, reason: Data(
 check(switchWithReason.message == "Switched project" && switchWithReason.isNormalProjectSwitch,
       "1001 with project-switch reason stays concise 'Switched project'")
 
+let drain1001 = WebSocketCloseLog.describe(closeCode: 1001, reason: Data("server restarting".utf8))
+check(drain1001.message == "Server going away (1001 · server restarting)" && !drain1001.isNormalProjectSwitch,
+      "1001 with server restart/drain reason is NOT classified as normal project switch")
+
+let fastPlan1 = WebSocketCloseLog.reconnectPlan(
+    isNormalProjectSwitch: true, wasTooShort: true, consecutiveFastSwitches: 0, failedAttempts: 0
+)
+check(fastPlan1.delay == 0.1 && fastPlan1.usedFastSwitch && fastPlan1.nextFastSwitches == 1,
+      "first rapid 1001 switch uses fast 0.1s reconnect")
+let cappedPlan = WebSocketCloseLog.reconnectPlan(
+    isNormalProjectSwitch: true, wasTooShort: true, consecutiveFastSwitches: 2, failedAttempts: 0
+)
+check(cappedPlan.delay >= LinkPolicy.retryDelay(afterFailures: 2) && !cappedPlan.usedFastSwitch,
+      "repeated rapid 1001 switches cap fast retries and back off via LinkPolicy")
+
 let drop1006 = WebSocketCloseLog.describe(closeCode: 1006, reason: nil)
 check(drop1006.message == "Unexpected drop (1006)" && !drop1006.isNormalProjectSwitch,
       "1006 abnormal closure clearly distinguished in history")
@@ -475,10 +490,23 @@ check(timeoutDrop.message.contains("Idle or network timeout") && !timeoutDrop.is
 let suspendedDrop = WebSocketCloseLog.describe(closeCode: 0, reason: nil, fallbackError: "Connection cancelled on background")
 check(suspendedDrop.message.contains("Connection suspended"), "iOS background suspension classified clearly")
 
-check(WebSocketCloseLog.sanitizedReason(Data("X-OrbitScan-Token: secret123".utf8)) == nil,
-      "close reason sanitizer never logs API tokens or auth headers")
-check(WebSocketCloseLog.sanitizedReason(Data("Authorization: Bearer abc".utf8)) == nil,
-      "close reason sanitizer strips Bearer headers")
+for secretSample in [
+    "X-OrbitScan-Token: secret123",
+    "Authorization: Bearer abc",
+    "Set-Cookie: session=xyz",
+    "Cookie: osd_12345",
+    "failed with osd_deadbeef",
+    "url?api_key=abc",
+    "url?secret=xyz",
+] {
+    check(WebSocketCloseLog.sanitizedReason(Data(secretSample.utf8)) == nil,
+          "sanitizedReason rejects secret marker: \(secretSample)")
+    let fallbackEntry = WebSocketCloseLog.describe(closeCode: 0, reason: nil, fallbackError: secretSample)
+    check(fallbackEntry.message == "Unexpected drop (no close code)",
+          "fallbackError sanitizer strips secret marker: \(secretSample)")
+}
+check(WebSocketCloseLog.sanitizedText("line1\r\nline2", maxLen: 64) == "line1  line2",
+      "sanitizedText strips CR/LF")
 
 if failures > 0 {
     print("\(failures) check(s) failed")

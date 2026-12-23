@@ -339,6 +339,10 @@ final class UploadQueue: ObservableObject {
 
     private func finish(_ item: PendingUpload, data: Data?, response: HTTPURLResponse?, error: Error?) {
         let wasRestarted = restarting.remove(item.id) != nil
+        guard pending.contains(where: { $0.id == item.id }) else {
+            attempts[item.id] = nil
+            return
+        }
         if let error {
             // Cancelled on purpose after a reconnect: send again straight away.
             if wasRestarted, (error as? URLError)?.code == .cancelled { return }
@@ -405,11 +409,11 @@ final class UploadQueue: ObservableObject {
     private func enforceBounds(preservingId: String?) {
         var total = pending.reduce(Int64(0)) { $0 + itemByteSize($1) }
         while pending.count > maxQueuedCount || total > maxDiskBytes {
-            // Prefer evicting the oldest non-in-flight capture that is not the just-added item.
+            // Prefer evicting the oldest non-in-flight capture, and always evict older items before the newly added item.
             let candidate =
                 pending.first(where: { $0.id != preservingId && inFlight[$0.id] == nil })
-                ?? pending.first(where: { inFlight[$0.id] == nil })
                 ?? pending.first(where: { $0.id != preservingId })
+                ?? pending.first(where: { inFlight[$0.id] == nil })
                 ?? pending.first
             guard let victim = candidate else { break }
             let victimBytes = itemByteSize(victim)

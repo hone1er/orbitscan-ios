@@ -129,4 +129,43 @@ check(CameraPreset.matching(CameraSettingsSnapshot(lens: .ultraWide, zoom: 1)) =
 check(CameraLabel.megapixels("8064×6048") == "48MP" && CameraLabel.megapixels("4032×3024") == "12MP", "photo size labels")
 check(CameraLabel.megapixels("--") == "--", "photo size before the camera starts")
 
+// MARK: Canonical Depth & Orientation Telemetry (docs/IOS_TELEMETRY_CONTRACT.md)
+
+check(CaptureTelemetry.exifOrientation(forCaptureRotationAngle: 0) == 1, "0° -> EXIF 1 (landscape-left)")
+check(CaptureTelemetry.exifOrientation(forCaptureRotationAngle: 90) == 6, "90° -> EXIF 6 (portrait upright)")
+check(CaptureTelemetry.exifOrientation(forCaptureRotationAngle: 180) == 3, "180° -> EXIF 3 (landscape-right)")
+check(CaptureTelemetry.exifOrientation(forCaptureRotationAngle: 270) == 8, "270° -> EXIF 8 (portrait upside-down)")
+check(CaptureTelemetry.exifOrientation(forCaptureRotationAngle: -90) == 8, "-90° wraps to EXIF 8")
+check(CaptureTelemetry.exifOrientation(forCaptureRotationAngle: .nan) == 1, "NaN defaults safely to EXIF 1")
+
+let portraitMotion: [String: Any] = [
+    "gravity": [0.0, -0.866, -0.5],
+    "pitch_deg": 60.0,
+    "roll_deg": 0.0,
+    "yaw_deg": 120.0,
+    "camera_azimuth_deg": 120.0,
+    "tilt_elevation_deg": 30,
+]
+let depthMeta = CaptureTelemetry.depthMetadataDictionary(
+    width: 768,
+    height: 576,
+    isFiltered: true,
+    accuracy: "absolute",
+    captureRotationAngle: 90,
+    motion: portraitMotion
+)
+check((depthMeta["width"] as? Int) == 768 && (depthMeta["height"] as? Int) == 576, "depth_meta preserves native landscape dimensions")
+check((depthMeta["orientation"] as? Int) == 6, "depth_meta includes explicit EXIF orientation 6 for portrait")
+check((depthMeta["captureRotationAngle"] as? Int) == 90, "depth_meta includes explicit captureRotationAngle")
+check((depthMeta["camera_azimuth_deg"] as? Double) == 120.0, "depth_meta preserves camera_azimuth_deg")
+check((depthMeta["tilt_elevation_deg"] as? Int) == 30, "depth_meta keeps backward-compatible tilt_elevation_deg")
+let grav = depthMeta["gravity"] as? [Double]
+check(grav == [0.0, -0.866, -0.5], "depth_meta preserves signed 3-float gravity vector")
+
+let landRightMeta = CaptureTelemetry.depthMetadataDictionary(
+    width: 128, height: 96, isFiltered: true, accuracy: "absolute", captureRotationAngle: 180, motion: portraitMotion
+)
+check((landRightMeta["orientation"] as? Int) == 3 && (landRightMeta["captureRotationAngle"] as? Int) == 180,
+      "landscape-right depth_meta emits EXIF 3 and captureRotationAngle 180")
+
 print("All camera framing checks passed.")

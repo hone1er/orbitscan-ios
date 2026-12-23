@@ -24,6 +24,8 @@ targets:
     scheme: {}
     sources:
       - path: Sources
+      - path: PrivacyInfo.xcprivacy
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.orbitscan.ios
@@ -34,6 +36,7 @@ targets:
         CFBundleDisplayName: OrbitScan
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        ITSAppUsesNonExemptEncryption: false
         NSCameraUsageDescription: "Captures synchronized 48MP photos, optional LiDAR/TrueDepth depth maps, and Studio pairing QR codes for precision 3D scanning."
         NSLocalNetworkUsageDescription: "Discovers and connects to OrbitScan Studio on your Mac over local Wi-Fi for synchronized 48MP 3D scanning."
         NSMotionUsageDescription: "Records gravity, pitch, and roll orientation metadata alongside each scan frame for accurate photogrammetry alignment."

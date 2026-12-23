@@ -176,7 +176,53 @@ try FileManager.default.createDirectory(at: root.appendingPathComponent("partial
 queue = makeQueue()
 check(queue.items.isEmpty && filesOnDisk() == 0, "half-written files are cleaned up")
 
-// 5. If the photo can't be saved, the caller is told
+// 5. Bounded queue caps (count & disk bytes), retrying count, and cancelPending cleanup
+let boundedRoot = FileManager.default.temporaryDirectory.appendingPathComponent("orbitscan-bounded-\(UUID().uuidString)")
+online = false
+let bounded = UploadQueue(directory: boundedRoot, urlSession: session, maxQueuedCount: 3, maxDiskBytes: 25)
+bounded.destination = { _ in .hold("Offline") }
+for n in 0..<5 {
+    var done = false
+    bounded.add(
+        kind: .photo,
+        shotId: "cap_\(n)",
+        target: CaptureTarget(sessionId: n < 4 ? "scan_cap" : "scan_other", studioKey: "mac-a", studioHost: "h"),
+        fields: ["pair_id": "cap_\(n)"],
+        attachments: [UploadAttachment(field: "file", filename: "a.heic", mimeType: "image/heic", data: Data(repeating: 0x41, count: 10))]
+    ) { err in
+        check(err == nil, "bounded capture \(n) saved")
+        done = true
+    }
+    check(wait { done }, "bounded capture \(n) finished saving")
+}
+// 25-byte disk cap holds at most 2 items of 10 bytes each (FIFO eviction dropped oldest 3)
+check(wait { bounded.items.count == 2 && bounded.droppedCount == 3 }, "byte cap evicts oldest FIFO and reports dropped count")
+check(bounded.items.map(\.shotId) == ["cap_3", "cap_4"], "newest items survive FIFO eviction")
+check(bounded.totalDiskBytes == 20, "totalDiskBytes tracks bounded queue footprint")
+bounded.clearDroppedCount()
+check(wait { bounded.droppedCount == 0 }, "clearDroppedCount resets notice")
+bounded.cancelPending(forSession: "scan_cap")
+check(wait { bounded.items.map(\.shotId) == ["cap_4"] }, "cancelPending cleans only the requested session")
+bounded.cancelPending()
+check(wait { bounded.items.isEmpty && bounded.totalDiskBytes == 0 }, "cancelPending() empties queue and disk")
+try? FileManager.default.removeItem(at: boundedRoot)
+
+// 6. Retrying count surfaces transient failure backoff and clears on delivery
+let retryRoot = FileManager.default.temporaryDirectory.appendingPathComponent("orbitscan-retry-\(UUID().uuidString)")
+FakeStudio.reset(fallback: .status(503))
+online = true
+let retryQueue = UploadQueue(directory: retryRoot, urlSession: session)
+retryQueue.destination = { item in
+    .send(URLRequest(url: URL(string: "https://studio.local/api/sessions/\(item.sessionId)/upload")!))
+}
+add(retryQueue, 1)
+check(wait { retryQueue.retryingCount == 1 }, "transient server error surfaces retryingCount == 1")
+FakeStudio.reset()
+retryQueue.resume()
+check(wait { retryQueue.items.isEmpty && retryQueue.retryingCount == 0 }, "retryingCount clears once uploaded")
+try? FileManager.default.removeItem(at: retryRoot)
+
+// 7. If the photo can't be saved, the caller is told
 try FileManager.default.removeItem(at: root)
 try Data().write(to: root)
 var failure: Error?

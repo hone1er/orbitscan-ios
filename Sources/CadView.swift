@@ -60,6 +60,9 @@ struct CadView: View {
     var body: some View {
         ScrollViewReader { proxy in
             List {
+                if let capabilityNotice = store.cadCapabilityNotice {
+                    cadCapabilityBanner(capabilityNotice)
+                }
                 if let job = store.cadJob, !startingOver {
                     jobSections(job, scrollProxy: proxy)
                 } else {
@@ -496,6 +499,28 @@ struct CadView: View {
         }
     }
 
+    // MARK: Capability & Usage-Limit Guidance
+
+    private func cadCapabilityBanner(_ message: String) -> some View {
+        Section {
+            VStack(alignment: .leading, spacing: 8) {
+                Label(CadErrorGuidance.cadExecDisabledTitle, systemImage: "lock.shield")
+                    .font(.headline)
+                    .foregroundStyle(.orange)
+                Text(message)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Dismiss") {
+                    store.cadCapabilityNotice = nil
+                }
+                .font(.footnote.weight(.semibold))
+            }
+            .padding(.vertical, 4)
+        }
+        .listRowBackground(Color.orange.opacity(0.12))
+    }
+
     // MARK: Job
 
     @ViewBuilder
@@ -509,6 +534,12 @@ struct CadView: View {
                     if let seconds = job.seconds {
                         Text("\(BuildJob.duration(seconds)) so far").font(.subheadline).foregroundStyle(.secondary)
                     }
+                }
+                if let usageSummary = job.usageLimitSummary {
+                    Text(usageSummary)
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if let question = job.question { Text(question) }
                 if job.status == .waitingForAgent {
@@ -524,7 +555,7 @@ struct CadView: View {
                 Button("Stop the Rebuild", role: .destructive) { confirmCancel = true }.disabled(isBusy)
             }
         }
-        .listRowBackground(StudioTheme.card)
+        .listRowBackground(job.isUsageLimitPaused ? Color.orange.opacity(0.12) : StudioTheme.card)
         if !job.isActive && (job.picturePath != nil || !job.perFaceMm.isEmpty || job.hasAccuracyIssues) {
             Section {
                 if let path = job.picturePath {
@@ -927,6 +958,7 @@ struct CadView: View {
     private func icon(_ job: CadJob) -> String {
         switch job.status {
         case .running: return "gearshape.2"
+        case .paused: return "pause.circle.fill"
         case .waitingForReply: return "questionmark.bubble"
         case .waitingForAgent: return "desktopcomputer"
         case .completed: return "checkmark.circle.fill"
@@ -938,7 +970,7 @@ struct CadView: View {
     private func color(_ job: CadJob) -> Color {
         switch job.status {
         case .completed: return .green
-        case .failed, .interrupted, .waitingForReply: return .orange
+        case .paused, .failed, .interrupted, .waitingForReply: return .orange
         default: return .primary
         }
     }

@@ -320,6 +320,51 @@ enum CameraPreset: String, CaseIterable, Identifiable {
     }
 }
 
+// MARK: - Canonical Capture Telemetry (docs/IOS_TELEMETRY_CONTRACT.md)
+
+enum CaptureTelemetry {
+    /// Maps AVCapture `videoRotationAngle` (degrees: 0, 90, 180, 270) to canonical EXIF tag 274:
+    /// 0° -> 1 (landscape-left), 90° -> 6 (portrait upright), 180° -> 3 (landscape-right), 270° -> 8 (portrait upside-down).
+    static func exifOrientation(forCaptureRotationAngle angle: Double) -> Int {
+        guard angle.isFinite else { return 1 }
+        let normalized = ((Int(angle.rounded()) % 360) + 360) % 360
+        let quarter = ((normalized + 45) / 90) % 4 * 90
+        switch quarter {
+        case 90: return 6
+        case 180: return 3
+        case 270: return 8
+        default: return 1
+        }
+    }
+
+    /// Builds canonical `depth_meta` dictionary including explicit `orientation` and `captureRotationAngle`
+    /// alongside sensor dimensions and motion telemetry (`gravity`, `camera_azimuth_deg`, `tilt_elevation_deg`).
+    static func depthMetadataDictionary(
+        width: Int,
+        height: Int,
+        isFiltered: Bool,
+        accuracy: String,
+        captureRotationAngle: Double,
+        motion: [String: Any]
+    ) -> [String: Any] {
+        let normalizedAngle = captureRotationAngle.isFinite
+            ? ((Int(captureRotationAngle.rounded()) % 360) + 360) % 360
+            : 0
+        var meta: [String: Any] = [
+            "width": width,
+            "height": height,
+            "is_filtered": isFiltered,
+            "accuracy": accuracy,
+            "orientation": exifOrientation(forCaptureRotationAngle: captureRotationAngle),
+            "captureRotationAngle": normalizedAngle,
+        ]
+        for (k, v) in motion {
+            meta[k] = v
+        }
+        return meta
+    }
+}
+
 // MARK: - Short labels
 
 enum CameraLabel {

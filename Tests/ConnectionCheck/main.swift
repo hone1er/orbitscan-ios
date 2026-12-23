@@ -451,6 +451,35 @@ check((1..<40).allSatisfy { LinkPolicy.retryDelay(afterFailures: $0) <= 1 }, "la
 check(LinkPolicy.wasTooShort(lasted: 0.2) && !LinkPolicy.wasTooShort(lasted: 60), "a connection that ends at once is not reopened in a tight loop")
 check(LinkPolicy.retryDelay(afterFailures: 500) == 5, "after a long time away, attempts are rarer")
 
+// MARK: WebSocket Close-Reason History Mapping
+let switchClose = WebSocketCloseLog.describe(closeCode: 1001, reason: nil)
+check(switchClose.message == "Switched project" && switchClose.isNormalProjectSwitch,
+      "1001 goingAway maps to calm 'Switched project' instead of alarming Disconnect")
+
+let switchWithReason = WebSocketCloseLog.describe(closeCode: 1001, reason: Data("project switched".utf8))
+check(switchWithReason.message == "Switched project" && switchWithReason.isNormalProjectSwitch,
+      "1001 with project-switch reason stays concise 'Switched project'")
+
+let drop1006 = WebSocketCloseLog.describe(closeCode: 1006, reason: nil)
+check(drop1006.message == "Unexpected drop (1006)" && !drop1006.isNormalProjectSwitch,
+      "1006 abnormal closure clearly distinguished in history")
+
+let drop1005 = WebSocketCloseLog.describe(closeCode: 1005, reason: nil)
+check(drop1005.message == "Dropped without close status (1005)" && !drop1005.isNormalProjectSwitch,
+      "1005 no-status drop clearly distinguished in history")
+
+let timeoutDrop = WebSocketCloseLog.describe(closeCode: 0, reason: nil, fallbackError: "The request timed out.")
+check(timeoutDrop.message.contains("Idle or network timeout") && !timeoutDrop.isNormalProjectSwitch,
+      "transport timeout classified clearly")
+
+let suspendedDrop = WebSocketCloseLog.describe(closeCode: 0, reason: nil, fallbackError: "Connection cancelled on background")
+check(suspendedDrop.message.contains("Connection suspended"), "iOS background suspension classified clearly")
+
+check(WebSocketCloseLog.sanitizedReason(Data("X-OrbitScan-Token: secret123".utf8)) == nil,
+      "close reason sanitizer never logs API tokens or auth headers")
+check(WebSocketCloseLog.sanitizedReason(Data("Authorization: Bearer abc".utf8)) == nil,
+      "close reason sanitizer strips Bearer headers")
+
 if failures > 0 {
     print("\(failures) check(s) failed")
     exit(1)

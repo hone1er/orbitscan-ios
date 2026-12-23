@@ -206,10 +206,11 @@ struct ManualCameraControlsSheet: View {
             }
 
             lockButtons(lock: "Lock Current", auto: "Auto", onLock: lockCurrentExposure, onAuto: camera.unlockExposure)
+            Toggle("Lock Exposure & WB Across Rings", isOn: $camera.lockExposureAndWBForRings)
         } header: {
             lockHeader("Exposure (ISO & Shutter)", isLocked: camera.exposureLocked)
         } footer: {
-            Text("Lock exposure on a turntable so brightness never flickers as the part rotates. Leave on **Auto** when walking around handheld in changing light.")
+            Text("Lock exposure on a turntable so brightness never flickers as the part rotates. When \"Lock Exposure & WB Across Rings\" is on, auto-turntable scans automatically lock exposure and white balance after metering and unlock when the scan ends.")
         }
     }
 

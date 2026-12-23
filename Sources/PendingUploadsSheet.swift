@@ -10,6 +10,7 @@ struct PendingUploadsSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var confirmDelete = false
+    @State private var confirmCancelAll = false
 
     /// Photos that will not send until the user decides.
     private var needsDecision: Set<String> {
@@ -33,8 +34,31 @@ struct PendingUploadsSheet: View {
                         LabeledContent("Saving on this iPhone", value: "\(inFlightCount)")
                     }
                     LabeledContent("Waiting on this iPhone", value: "\(uploads.items.count)")
+                    if uploads.retryingCount > 0 {
+                        LabeledContent("Retrying", value: "\(uploads.retryingCount)")
+                            .foregroundStyle(.orange)
+                    }
+                    if uploads.droppedCount > 0 {
+                        LabeledContent("Dropped (queue limit)", value: "\(uploads.droppedCount)")
+                            .foregroundStyle(.orange)
+                    }
                 } footer: {
                     Text(summary)
+                }
+
+                if uploads.droppedCount > 0 {
+                    Section {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label(
+                                "\(uploads.droppedCount) oldest queued photo\(uploads.droppedCount == 1 ? "" : "s") dropped to stay within the device storage limit.",
+                                systemImage: "exclamationmark.triangle.fill"
+                            )
+                            .font(.subheadline)
+                            .foregroundStyle(.orange)
+                            Button("Dismiss Notice") { uploads.clearDroppedCount() }
+                                .font(.footnote.weight(.semibold))
+                        }
+                    }
                 }
 
                 if !uploads.items.isEmpty {
@@ -52,6 +76,16 @@ struct PendingUploadsSheet: View {
                                 }
                             }
                         }
+                    }
+                }
+
+                if !uploads.items.isEmpty && needsDecision.isEmpty {
+                    Section {
+                        Button("Cancel & Clear Waiting Photos", role: .destructive) {
+                            confirmCancelAll = true
+                        }
+                    } footer: {
+                        Text("Cancels queued retries and frees local temporary storage on this iPhone.")
                     }
                 }
 
@@ -83,6 +117,13 @@ struct PendingUploadsSheet: View {
                 }
             } message: {
                 Text("They are not on your Mac. This cannot be undone.")
+            }
+            .confirmationDialog("Cancel waiting uploads?", isPresented: $confirmCancelAll, titleVisibility: .visible) {
+                Button("Clear \(uploads.items.count) Waiting", role: .destructive) {
+                    uploads.cancelPending()
+                }
+            } message: {
+                Text("Photos not yet received by your Mac will be removed from this iPhone.")
             }
         }
     }

@@ -112,6 +112,17 @@ struct CaptureView: View {
         )
     }
 
+    private func handleAutoScanRingLock(_ status: AutoScanState.Status?) {
+        switch status {
+        case .running:
+            camera.lockExposureAndWhiteBalanceForRing()
+        case .waitingForArm:
+            break
+        default:
+            camera.unlockRingExposureAndWhiteBalance()
+        }
+    }
+
     /// Changes when the camera shows another project, or Studio says what is in this one.
     private var framingKey: [String?] { [sync.sessionId, project?.matPreset] }
 
@@ -168,6 +179,15 @@ struct CaptureView: View {
             lastLens = camera.activeLens
         }
         .onChange(of: camera.notice) { _, notice in if let notice { showNotice(notice) } }
+        .onChange(of: store.autoScan?.status, initial: true) { _, status in
+            handleAutoScanRingLock(status)
+        }
+        .onChange(of: sync.sessionId) { _, _ in
+            camera.unlockRingExposureAndWhiteBalance()
+        }
+        .onDisappear {
+            camera.unlockRingExposureAndWhiteBalance()
+        }
         .onAppear {
             sync.onScheduledShutter = { shotId, skewMs, target in
                 triggerShutterCapture(shotId: shotId, skewMs: skewMs, target: target)
@@ -434,6 +454,15 @@ struct CaptureView: View {
                 .foregroundStyle(.white)
                 .lineLimit(isLandscape ? 1 : 2)
                 .minimumScaleFactor(0.8)
+            if camera.ringLockActive {
+                Label("AE/WB", systemImage: "lock.fill")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(StudioTheme.amber, in: Capsule())
+                    .accessibilityLabel("Exposure and white balance locked for scan rings")
+            }
             Spacer(minLength: 4)
             Button(role: .destructive) {
                 Task { await store.stopAutoScan() }

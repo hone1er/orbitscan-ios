@@ -941,14 +941,34 @@ struct ViewerModel: Identifiable, Equatable, Hashable {
 /// One attempt at rebuilding the scan as an editable CAD model.
 struct CadJob: Identifiable, Equatable {
     enum Status: Equatable {
-        case running, waitingForReply, waitingForAgent, completed, failed, cancelled, interrupted
+        case running, paused, waitingForReply, waitingForAgent, completed, failed, cancelled, interrupted
         case other(String)
+    }
+
+    struct UsageLimit: Equatable {
+        let provider: String?
+        let model: String?
+        let message: String?
+        let resetHint: String?
+        let retryAfterSeconds: Double?
+
+        init?(_ json: JSON) {
+            guard json.raw is [String: Any] else { return nil }
+            provider = json["provider"].string
+            model = json["model"].string
+            message = json["message"].string
+            resetHint = json["reset_hint"].string
+            retryAfterSeconds = json["retry_after_seconds"].finiteNumber
+        }
     }
 
     let id: String
     let scanId: String
     let status: Status
     let stage: String?
+    let pauseReason: String?
+    let canResume: Bool
+    let usageLimit: UsageLimit?
     let progress: Double
     let seconds: Double?
     let activity: String?
@@ -976,6 +996,7 @@ struct CadJob: Identifiable, Equatable {
         let state = json["status"].string ?? "unknown"
         switch state {
         case "running", "queued": status = .running
+        case "paused": status = .paused
         case "waiting_input": status = .waitingForReply
         case "handoff_ready": status = .waitingForAgent
         case "completed": status = .completed
@@ -985,6 +1006,9 @@ struct CadJob: Identifiable, Equatable {
         default: status = .other(state)
         }
         stage = json["stage"].string
+        pauseReason = json["pause_reason"].string
+        canResume = json["can_resume"].bool
+        usageLimit = UsageLimit(json["usage_limit"])
         progress = min(1, max(0, json["progress"].double ?? 0))
         seconds = json["elapsed_seconds"].double
         activity = json["latest_activity"].string
@@ -1016,19 +1040,27 @@ struct CadJob: Identifiable, Equatable {
     }
 
     static func == (a: CadJob, b: CadJob) -> Bool {
-        a.id == b.id && a.status == b.status && a.stage == b.stage && a.progress == b.progress && a.seconds == b.seconds
-            && a.activity == b.activity && a.log == b.log && a.question == b.question && a.accepted == b.accepted
-            && a.revision == b.revision && a.grade == b.grade && a.distanceMm == b.distanceMm
-            && a.cadToScanTransform == b.cadToScanTransform && a.rebuiltStlUrl == b.rebuiltStlUrl
-            && a.perFaceMm == b.perFaceMm && a.files.map(\.path) == b.files.map(\.path)
+        a.id == b.id && a.status == b.status && a.stage == b.stage && a.pauseReason == b.pauseReason
+            && a.canResume == b.canResume && a.usageLimit == b.usageLimit && a.progress == b.progress
+            && a.seconds == b.seconds && a.activity == b.activity && a.log == b.log && a.question == b.question
+            && a.accepted == b.accepted && a.revision == b.revision && a.grade == b.grade
+            && a.distanceMm == b.distanceMm && a.cadToScanTransform == b.cadToScanTransform
+            && a.rebuiltStlUrl == b.rebuiltStlUrl && a.perFaceMm == b.perFaceMm
+            && a.files.map(\.path) == b.files.map(\.path)
     }
 
     /// Studio is still working on it, so the app keeps asking for news.
     var isActive: Bool { status == .running || status == .waitingForReply }
 
+    /// True when Studio paused the CAD rebuild because the AI provider hit a usage or rate limit.
+    var isUsageLimitPaused: Bool {
+        status == .paused && (pauseReason == "usage_limit" || stage == "usage_limit" || usageLimit != nil)
+    }
+
     var title: String {
         switch status {
         case .running: return "Rebuilding as CAD"
+        case .paused: return isUsageLimitPaused ? "Paused — usage limit reached" : "Paused"
         case .waitingForReply: return "The AI has a question"
         case .waitingForAgent: return "Waiting for an AI agent on your Mac"
         case .completed: return "CAD model ready"
@@ -1039,6 +1071,20 @@ struct CadJob: Identifiable, Equatable {
         }
     }
 
+    /// Calm plain-English explanation when paused due to an AI usage/rate limit.
+    var usageLimitSummary: String? {
+        guard isUsageLimitPaused else { return nil }
+        let modelParts = [usageLimit?.provider, usageLimit?.model]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let subject = modelParts.isEmpty ? "The selected AI model" : modelParts.joined(separator: " · ")
+        var text = "\(subject) reached its usage limit. Your progress is saved — open OrbitScan Studio on your Mac to switch models and resume right where it left off."
+        if let hint = usageLimit?.resetHint?.trimmingCharacters(in: .whitespacesAndNewlines), !hint.isEmpty {
+            text += " (\(hint))"
+        }
+        return text
+    }
+
     var stageText: String {
         switch stage {
         case "queued", "analyzing_mesh": return "Measuring the scan"
@@ -1046,6 +1092,7 @@ struct CadJob: Identifiable, Equatable {
         case "executing_cad": return "Building the CAD model"
         case "deviation_audit": return "Comparing it with the scan"
         case "independent_review": return "Checking the result"
+        case "usage_limit": return "Paused — progress saved"
         default: return activity ?? "Working"
         }
     }
@@ -1055,7 +1102,7 @@ struct CadJob: Identifiable, Equatable {
 
     /// Why it stopped, without Studio's internal check names.
     var problemText: String? {
-        guard status != .completed, let error else { return nil }
+        guard status != .completed, !isUsageLimitPaused, let error else { return nil }
         guard error.contains("failed QA") else { return error }
         return "Studio compares every CAD model with the scan. This one is too different to use. Describe what is wrong below, or start again."
     }
@@ -1327,5 +1374,26 @@ enum UserNumber {
         let cleaned = text.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")
         guard let value = Double(cleaned), value.isFinite, value > 0, value <= 10_000 else { return nil }
         return value
+    }
+}
+
+/// Plain-English guidance for Studio CAD capability refusals (e.g. default-OFF paired-device `allow_cad_exec`).
+enum CadErrorGuidance {
+    static let cadExecDisabledTitle = "CAD runs are turned off for this iPhone"
+    static let cadExecDisabledMessage =
+        "Open Studio on your Mac → Paired Devices → enable \"Allow CAD runs\" for this iPhone. Capturing photos, building scans, and viewing or stopping jobs continue to work."
+
+    static func isCadExecutionDisabled(status: Int, detail: String?) -> Bool {
+        guard status == 403 else { return false }
+        let lower = (detail ?? "").lowercased()
+        if lower.isEmpty { return true }
+        return lower.contains("cad")
+            || lower.contains("paired device")
+            || lower.contains("allow_cad_exec")
+            || lower.contains("off by default")
+    }
+
+    static func friendlyMessage(status: Int, detail: String?) -> String? {
+        isCadExecutionDisabled(status: status, detail: detail) ? cadExecDisabledMessage : nil
     }
 }

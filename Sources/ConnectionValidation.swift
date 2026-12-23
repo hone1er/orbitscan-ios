@@ -794,3 +794,94 @@ enum ConnectionValidation {
         return "Server at \(host) is not OrbitScan Studio"
     }
 }
+
+/// Classifies WebSocket close codes and sanitized close reasons for user-visible connection history.
+/// Never logs tokens, secrets, or raw HTTP headers.
+enum WebSocketCloseLog {
+    struct Entry: Equatable {
+        let message: String
+        let isNormalProjectSwitch: Bool
+    }
+
+    /// Extracts a printable, bounded, secret-free close reason string from raw WebSocket close payload bytes.
+    static func sanitizedReason(_ raw: Data?) -> String? {
+        guard let raw, !raw.isEmpty,
+              var text = String(data: raw.prefix(120), encoding: .utf8) else {
+            return nil
+        }
+        text = text
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        let lower = text.lowercased()
+        if lower.contains("x-orbitscan-token")
+            || lower.contains("authorization")
+            || lower.contains("bearer ")
+            || lower.contains("token=") {
+            return nil
+        }
+        return String(text.prefix(80))
+    }
+
+    /// Maps WebSocket close codes and fallback transport errors to clear, troubleshooting-friendly history entries.
+    static func describe(closeCode: Int, reason: Data?, fallbackError: String? = nil) -> Entry {
+        let cleanReason = sanitizedReason(reason)
+        let lowerReason = cleanReason?.lowercased() ?? ""
+
+        switch closeCode {
+        case 1001:
+            if lowerReason.isEmpty
+                || lowerReason.contains("project")
+                || lowerReason.contains("session")
+                || lowerReason.contains("switch")
+                || lowerReason.contains("going away") {
+                return Entry(message: "Switched project", isNormalProjectSwitch: true)
+            }
+            return Entry(message: "Switched project (1001 · \(cleanReason!))", isNormalProjectSwitch: true)
+        case 1000:
+            return Entry(
+                message: cleanReason.map { "Closed normally (1000 · \($0))" } ?? "Closed normally (1000)",
+                isNormalProjectSwitch: false
+            )
+        case 1005:
+            return Entry(
+                message: "Dropped without close status (1005)",
+                isNormalProjectSwitch: false
+            )
+        case 1006:
+            return Entry(
+                message: cleanReason.map { "Unexpected drop (1006 · \($0))" } ?? "Unexpected drop (1006)",
+                isNormalProjectSwitch: false
+            )
+        case 1008:
+            return Entry(
+                message: "Session or sign-in rejected (1008)",
+                isNormalProjectSwitch: false
+            )
+        case 4000:
+            return Entry(
+                message: "Replaced by a newer connection (4000)",
+                isNormalProjectSwitch: false
+            )
+        case 0:
+            if let err = fallbackError?.trimmingCharacters(in: .whitespacesAndNewlines), !err.isEmpty {
+                let lowerErr = err.lowercased()
+                let clipped = String(err.prefix(64))
+                if lowerErr.contains("timed out") || lowerErr.contains("timeout") {
+                    return Entry(message: "Idle or network timeout (\(clipped))", isNormalProjectSwitch: false)
+                }
+                if lowerErr.contains("cancel") || lowerErr.contains("suspend") || lowerErr.contains("background") {
+                    return Entry(message: "Connection suspended (\(clipped))", isNormalProjectSwitch: false)
+                }
+                return Entry(message: "Unexpected drop (\(clipped))", isNormalProjectSwitch: false)
+            }
+            return Entry(message: "Unexpected drop (no close code)", isNormalProjectSwitch: false)
+        default:
+            if let cleanReason {
+                return Entry(message: "Closed (code \(closeCode) · \(cleanReason))", isNormalProjectSwitch: false)
+            }
+            return Entry(message: "Closed (code \(closeCode))", isNormalProjectSwitch: false)
+        }
+    }
+}

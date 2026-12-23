@@ -451,6 +451,63 @@ check((1..<40).allSatisfy { LinkPolicy.retryDelay(afterFailures: $0) <= 1 }, "la
 check(LinkPolicy.wasTooShort(lasted: 0.2) && !LinkPolicy.wasTooShort(lasted: 60), "a connection that ends at once is not reopened in a tight loop")
 check(LinkPolicy.retryDelay(afterFailures: 500) == 5, "after a long time away, attempts are rarer")
 
+// MARK: WebSocket Close-Reason History Mapping
+let switchClose = WebSocketCloseLog.describe(closeCode: 1001, reason: nil)
+check(switchClose.message == "Switched project" && switchClose.isNormalProjectSwitch,
+      "1001 goingAway maps to calm 'Switched project' instead of alarming Disconnect")
+
+let switchWithReason = WebSocketCloseLog.describe(closeCode: 1001, reason: Data("project switched".utf8))
+check(switchWithReason.message == "Switched project" && switchWithReason.isNormalProjectSwitch,
+      "1001 with project-switch reason stays concise 'Switched project'")
+
+let drain1001 = WebSocketCloseLog.describe(closeCode: 1001, reason: Data("server restarting".utf8))
+check(drain1001.message == "Server going away (1001 · server restarting)" && !drain1001.isNormalProjectSwitch,
+      "1001 with server restart/drain reason is NOT classified as normal project switch")
+
+let fastPlan1 = WebSocketCloseLog.reconnectPlan(
+    isNormalProjectSwitch: true, wasTooShort: true, consecutiveFastSwitches: 0, failedAttempts: 0
+)
+check(fastPlan1.delay == 0.1 && fastPlan1.usedFastSwitch && fastPlan1.nextFastSwitches == 1,
+      "first rapid 1001 switch uses fast 0.1s reconnect")
+let cappedPlan = WebSocketCloseLog.reconnectPlan(
+    isNormalProjectSwitch: true, wasTooShort: true, consecutiveFastSwitches: 2, failedAttempts: 0
+)
+check(cappedPlan.delay >= LinkPolicy.retryDelay(afterFailures: 2) && !cappedPlan.usedFastSwitch,
+      "repeated rapid 1001 switches cap fast retries and back off via LinkPolicy")
+
+let drop1006 = WebSocketCloseLog.describe(closeCode: 1006, reason: nil)
+check(drop1006.message == "Unexpected drop (1006)" && !drop1006.isNormalProjectSwitch,
+      "1006 abnormal closure clearly distinguished in history")
+
+let drop1005 = WebSocketCloseLog.describe(closeCode: 1005, reason: nil)
+check(drop1005.message == "Dropped without close status (1005)" && !drop1005.isNormalProjectSwitch,
+      "1005 no-status drop clearly distinguished in history")
+
+let timeoutDrop = WebSocketCloseLog.describe(closeCode: 0, reason: nil, fallbackError: "The request timed out.")
+check(timeoutDrop.message.contains("Idle or network timeout") && !timeoutDrop.isNormalProjectSwitch,
+      "transport timeout classified clearly")
+
+let suspendedDrop = WebSocketCloseLog.describe(closeCode: 0, reason: nil, fallbackError: "Connection cancelled on background")
+check(suspendedDrop.message.contains("Connection suspended"), "iOS background suspension classified clearly")
+
+for secretSample in [
+    "X-OrbitScan-Token: secret123",
+    "Authorization: Bearer abc",
+    "Set-Cookie: session=xyz",
+    "Cookie: osd_12345",
+    "failed with osd_deadbeef",
+    "url?api_key=abc",
+    "url?secret=xyz",
+] {
+    check(WebSocketCloseLog.sanitizedReason(Data(secretSample.utf8)) == nil,
+          "sanitizedReason rejects secret marker: \(secretSample)")
+    let fallbackEntry = WebSocketCloseLog.describe(closeCode: 0, reason: nil, fallbackError: secretSample)
+    check(fallbackEntry.message == "Unexpected drop (no close code)",
+          "fallbackError sanitizer strips secret marker: \(secretSample)")
+}
+check(WebSocketCloseLog.sanitizedText("line1\r\nline2", maxLen: 64) == "line1  line2",
+      "sanitizedText strips CR/LF")
+
 if failures > 0 {
     print("\(failures) check(s) failed")
     exit(1)

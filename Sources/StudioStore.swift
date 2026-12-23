@@ -28,6 +28,8 @@ final class StudioStore: ObservableObject {
     /// What is being done right now, so its button can show it and cannot be pressed twice.
     @Published private(set) var busy: Set<Action> = []
     @Published var problem: String?
+    /// Calm guidance shown in CadView when Studio blocks paired-phone CAD execution (`allow_cad_exec` off by default).
+    @Published var cadCapabilityNotice: String?
     /// Blurry photos are worth knowing about while still standing at the part.
     @Published private(set) var lastPhotoNote: PhotoNote?
     /// Live turntable auto-scan state (active running or waiting for manual arm adjustment).
@@ -60,11 +62,15 @@ final class StudioStore: ObservableObject {
             .sink { [weak self] _ in
                 self?.project = nil
                 self?.cadJob = nil
+                self?.cadCapabilityNotice = nil
                 self?.autoScan = nil
                 Task { await self?.loadProjects() }
             }.store(in: &watchers)
         sync.$wantsConnection.removeDuplicates().filter { !$0 }
-            .sink { [weak self] _ in self?.autoScan = nil }.store(in: &watchers)
+            .sink { [weak self] _ in
+                self?.autoScan = nil
+                self?.cadCapabilityNotice = nil
+            }.store(in: &watchers)
         Task { [weak self] in await self?.keepAsking() }
     }
 
@@ -398,6 +404,7 @@ final class StudioStore: ObservableObject {
             }
             if let cadApp = plan.cadApp { body["cad_adapter"] = cadApp.id }
             let data = try await self.sync.request("POST", "/api/cad-agent/run", body: body, timeout: 60)
+            self.cadCapabilityNotice = nil
             self.cadJob = CadJob(JSON(data: data)["job"]) ?? self.cadJob
         }
     }
@@ -429,6 +436,7 @@ final class StudioStore: ObservableObject {
         await run(.cad) {
             guard let id = self.cadJob.flatMap({ OrbitSyncManager.encodedSessionPathSegment($0.id) }) else { return }
             let data = try await self.sync.request("POST", "/api/cad-agent/jobs/\(id)/\(what)", body: body, timeout: 60)
+            if what != "cancel" { self.cadCapabilityNotice = nil }
             if let job = CadJob(JSON(data: data)["job"]) { self.cadJob = job }
         }
     }
@@ -711,6 +719,10 @@ final class StudioStore: ObservableObject {
             try await work()
             return true
         } catch is CancellationError {
+            return false
+        } catch let OrbitSyncManager.StudioError.refused(status, detail)
+            where action == .cad && CadErrorGuidance.isCadExecutionDisabled(status: status, detail: detail) {
+            cadCapabilityNotice = CadErrorGuidance.cadExecDisabledMessage
             return false
         } catch {
             problem = error.localizedDescription

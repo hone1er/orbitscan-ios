@@ -159,6 +159,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     private var connectedAt: Date?
     /// The connection being checked because it went quiet.
     private weak var suspectTask: URLSessionWebSocketTask?
+    private var consecutiveFastProjectSwitches = 0
     /// What happened to the connection lately, newest last, to find out why a scan was interrupted.
     @Published private(set) var connectionLog: [String] = UserDefaults.standard.stringArray(forKey: "orbitscan.connectionLog") ?? []
     private var liveFrameInFlight = false
@@ -952,26 +953,41 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         fastPathPending = false
     }
 
-    private func connectionLost(reason: String? = nil, preserveStudioReady: Bool = false) {
-        if isConnected || failedAttempts == 0 { noteConnection("Lost\(reason.map { ": \($0)" } ?? "")") }
+    private func connectionLost(
+        reason: String? = nil,
+        preserveStudioReady: Bool = false,
+        logEvent: String? = nil,
+        isNormalProjectSwitch: Bool = false
+    ) {
+        if let logEvent {
+            noteConnection(logEvent)
+        } else if isConnected || failedAttempts == 0 {
+            noteConnection("Lost\(reason.map { ": \($0)" } ?? "")")
+        }
         closeSocket()
         if !preserveStudioReady {
             studioReady = false
         }
         guard wantsConnection, pendingCertTrust == nil else { return }
-        if let connectedAt, LinkPolicy.wasTooShort(lasted: Date().timeIntervalSince(connectedAt)) {
-            failedAttempts = max(failedAttempts, 2)
-        }
+        let wasTooShort = connectedAt.map { LinkPolicy.wasTooShort(lasted: Date().timeIntervalSince($0)) } ?? false
         if connectedAt != nil {
             urlSession.flush {}
             uploadURLSession.flush {}
         }
         connectedAt = nil
-        let delay = LinkPolicy.retryDelay(afterFailures: failedAttempts)
-        failedAttempts += 1
+        let plan = WebSocketCloseLog.reconnectPlan(
+            isNormalProjectSwitch: isNormalProjectSwitch,
+            wasTooShort: wasTooShort,
+            consecutiveFastSwitches: consecutiveFastProjectSwitches,
+            failedAttempts: failedAttempts
+        )
+        consecutiveFastProjectSwitches = plan.nextFastSwitches
+        failedAttempts = plan.nextFailedAttempts
         let waiting = uploads.waitingCount
         let detail = reason.flatMap { $0.isEmpty ? nil : $0 }
-        if waiting == 0 {
+        if plan.usedFastSwitch {
+            statusMessage = "Switching project…"
+        } else if waiting == 0 {
             statusMessage = detail.map { "Reconnecting… \($0)" } ?? "Reconnecting to Studio…"
         } else {
             let suffix = detail.map { " (\($0))" } ?? ""
@@ -979,12 +995,13 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         }
         let retry = DispatchWorkItem { [weak self] in self?.startAttempt() }
         reconnectWork = retry
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: retry)
+        DispatchQueue.main.asyncAfter(deadline: .now() + plan.delay, execute: retry)
     }
 
     /// Stop trying: retrying cannot help until the user changes something.
     private func stopConnecting(_ message: String) {
         noteConnection("Stopped: \(message)")
+        consecutiveFastProjectSwitches = 0
         closeSocket()
         studioReady = false
         wantsConnection = false
@@ -1230,6 +1247,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             studioScanName = name
             return
         }
+        noteConnection("Switched project")
         setProject(id)
         guard wantsConnection, sessionId == id else { return }
         failedAttempts = 0
@@ -1314,7 +1332,11 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             guard let self, self.isConnected, let activeTask = self.wsTask else { return }
             switch LinkPolicy.step(silentFor: Date().timeIntervalSince(self.lastMessageAt)) {
             case .lost:
-                self.connectionLost(reason: "Studio did not answer for \(Int(LinkPolicy.deadAfter)) s", preserveStudioReady: true)
+                self.connectionLost(
+                    reason: "Studio did not answer for \(Int(LinkPolicy.deadAfter)) s",
+                    preserveStudioReady: true,
+                    logEvent: "Idle timeout (Studio did not answer for \(Int(LinkPolicy.deadAfter)) s)"
+                )
                 return
             case .check: self.verifyConnection()
             case .fine: break
@@ -1341,25 +1363,35 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         }
     }
 
-    fileprivate func handleSocketClose(task: URLSessionWebSocketTask, closeCode: URLSessionWebSocketTask.CloseCode) {
+    fileprivate func handleSocketClose(
+        task: URLSessionWebSocketTask,
+        closeCode: URLSessionWebSocketTask.CloseCode,
+        reason: Data?
+    ) {
         if closeCode.rawValue == 4000, task !== wsTask {
             // Superseded socket intentionally closed by Studio when replaced by a newer socket from this device.
             return
         }
         guard task === wsTask else { return }
+        let entry = WebSocketCloseLog.describe(closeCode: closeCode.rawValue, reason: reason)
         if closeCode.rawValue == 4000 {
             stopConnecting("Disconnected: replaced by another connection. Tap Connect to reconnect.")
             return
         }
         if closeCode == .policyViolation {
-            handlePolicyViolationClose()
+            handlePolicyViolationClose(logEvent: entry.message)
             return
         }
         if fastPathPending {
             handleFastPathFallback()
             return
         }
-        connectionLost(preserveStudioReady: true)
+        connectionLost(
+            reason: entry.isNormalProjectSwitch ? nil : entry.message,
+            preserveStudioReady: true,
+            logEvent: entry.message,
+            isNormalProjectSwitch: entry.isNormalProjectSwitch
+        )
     }
 
     fileprivate func handleSocketComplete(task: URLSessionWebSocketTask, error: Error?) {
@@ -1367,12 +1399,17 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             return
         }
         guard task === wsTask else { return }
+        let entry = WebSocketCloseLog.describe(
+            closeCode: task.closeCode.rawValue,
+            reason: task.closeReason,
+            fallbackError: error?.localizedDescription
+        )
         if task.closeCode.rawValue == 4000 {
             stopConnecting("Disconnected: replaced by another connection. Tap Connect to reconnect.")
             return
         }
         if task.closeCode == .policyViolation {
-            handlePolicyViolationClose()
+            handlePolicyViolationClose(logEvent: entry.message)
             return
         }
         if fastPathPending {
@@ -1380,10 +1417,16 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             return
         }
         // Also when iOS cancelled it. A connection the app closed itself is no longer `wsTask`, and never gets here.
-        connectionLost(reason: error?.localizedDescription, preserveStudioReady: true)
+        let safeDetail = WebSocketCloseLog.sanitizedText(error?.localizedDescription, maxLen: 64) ?? entry.message
+        connectionLost(
+            reason: entry.isNormalProjectSwitch ? nil : safeDetail,
+            preserveStudioReady: true,
+            logEvent: entry.message,
+            isNormalProjectSwitch: entry.isNormalProjectSwitch
+        )
     }
 
-    private func handlePolicyViolationClose() {
+    private func handlePolicyViolationClose(logEvent: String = "Session or sign-in rejected (1008)") {
         // Close code 1008: stale session or rejected auth — clear session and fall back to full probe/auth.
         if !sessionId.isEmpty {
             sessionId = ""
@@ -1392,7 +1435,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         authSatisfiedStudioKey = nil
         forceFullProbe = true
         fastPathPending = false
-        connectionLost(preserveStudioReady: false)
+        connectionLost(reason: "Session expired or sign-in rejected", preserveStudioReady: false, logEvent: logEvent)
     }
 
     private func handleFastPathFallback() {
@@ -1860,7 +1903,7 @@ extension OrbitSyncManager: URLSessionWebSocketDelegate {
         reason: Data?
     ) {
         DispatchQueue.main.async {
-            self.handleSocketClose(task: webSocketTask, closeCode: closeCode)
+            self.handleSocketClose(task: webSocketTask, closeCode: closeCode, reason: reason)
         }
     }
 

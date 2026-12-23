@@ -121,6 +121,26 @@ final class PrecisionCameraController: NSObject, ObservableObject {
     @Published var exposureLocked = false
     @Published var focusLocked = false
     @Published var whiteBalanceLocked = false
+    /// Automatically locks exposure and white balance when an auto-turntable scan ring begins,
+    /// keeping lighting and color consistent across rings and unlocking cleanly when the scan ends.
+    @Published var lockExposureAndWBForRings: Bool = {
+        let key = "org.orbitscan.ios.lockAEWBForRings.v1"
+        if UserDefaults.standard.object(forKey: key) == nil { return true }
+        return UserDefaults.standard.bool(forKey: key)
+    }() {
+        didSet {
+            UserDefaults.standard.set(lockExposureAndWBForRings, forKey: Self.ringLockStorageKey)
+            if !lockExposureAndWBForRings && ringLockActive {
+                unlockRingExposureAndWhiteBalance()
+            }
+        }
+    }
+    private static let ringLockStorageKey = "org.orbitscan.ios.lockAEWBForRings.v1"
+    /// True while exposure/WB were locked automatically for an active scan ring.
+    @Published private(set) var ringLockActive = false
+    private var ringLockedExposure = false
+    private var ringLockedWhiteBalance = false
+    private var ringLockGeneration = 0
     @Published var proRAWSupported = false
     @Published var useAppleProRAW = false
     /// Depth works right now, with this lens and zoom.
@@ -260,6 +280,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
     private struct CaptureSnapshot {
         let motion: MotionTelemetry
         var camera: CameraCaptureMetadata
+        var captureRotationAngle: Double = 90
     }
 
     private let pipeline = CapturePipeline<CaptureSnapshot>(maxInFlight: maxInFlightCaptures)
@@ -891,10 +912,86 @@ final class PrecisionCameraController: NSObject, ObservableObject {
                 whiteBalanceLocked = shouldLock
             }
             dev.unlockForConfiguration()
+            ringLockGeneration += 1
+            ringLockActive = false
+            ringLockedExposure = false
+            ringLockedWhiteBalance = false
             syncLiveCameraReadouts()
             lastStatus = shouldLock ? "AE / AF / WB Locked" : "Auto AE / AF / WB"
         } catch {
             lastStatus = "Lock error: \(error.localizedDescription)"
+        }
+    }
+
+    /// Lock exposure and white balance across scan rings after initial metering settles.
+    /// Safe on devices/simulators that lack WB lock support; preserves any pre-existing manual lock.
+    func lockExposureAndWhiteBalanceForRing() {
+        guard lockExposureAndWBForRings, !ringLockActive else { return }
+        guard activeDevice != nil else { return }
+        ringLockGeneration += 1
+        let gen = ringLockGeneration
+        let settleDeadline = Date().addingTimeInterval(0.45)
+
+        func applyRingLock() {
+            guard gen == self.ringLockGeneration, self.lockExposureAndWBForRings else { return }
+            guard let dev = self.activeDevice else { return }
+            if (dev.isAdjustingExposure || dev.isAdjustingWhiteBalance), Date() < settleDeadline {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { applyRingLock() }
+                return
+            }
+            let lockExp = !self.exposureLocked && dev.isExposureModeSupported(.locked)
+            let lockWB = !self.whiteBalanceLocked && dev.isWhiteBalanceModeSupported(.locked)
+            guard lockExp || lockWB else { return }
+            do {
+                try dev.lockForConfiguration()
+                defer { dev.unlockForConfiguration() }
+                if lockExp {
+                    dev.exposureMode = .locked
+                    self.exposureLocked = true
+                    self.ringLockedExposure = true
+                }
+                if lockWB {
+                    dev.whiteBalanceMode = .locked
+                    self.whiteBalanceLocked = true
+                    self.ringLockedWhiteBalance = true
+                }
+                self.ringLockActive = self.ringLockedExposure || self.ringLockedWhiteBalance
+                self.syncLiveCameraReadouts()
+                if self.ringLockActive {
+                    self.lastStatus = self.ringLockedWhiteBalance ? "Ring AE / WB Locked" : "Ring AE Locked"
+                }
+            } catch {
+                self.unlockRingExposureAndWhiteBalance()
+            }
+        }
+
+        applyRingLock()
+    }
+
+    /// Safely unlocks only the exposure/WB axes locked automatically by an active scan ring.
+    func unlockRingExposureAndWhiteBalance() {
+        ringLockGeneration += 1
+        let restoreExp = ringLockedExposure
+        let restoreWB = ringLockedWhiteBalance
+        ringLockActive = false
+        ringLockedExposure = false
+        ringLockedWhiteBalance = false
+        guard restoreExp || restoreWB, let dev = activeDevice else { return }
+        do {
+            try dev.lockForConfiguration()
+            defer { dev.unlockForConfiguration() }
+            if restoreExp, dev.isExposureModeSupported(.continuousAutoExposure) {
+                dev.exposureMode = .continuousAutoExposure
+                exposureLocked = false
+            }
+            if restoreWB, dev.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                dev.whiteBalanceMode = .continuousAutoWhiteBalance
+                whiteBalanceLocked = false
+            }
+        } catch {
+            // Best-effort cleanup; keep flags consistent if the device is unavailable.
+            if restoreExp { exposureLocked = false }
+            if restoreWB { whiteBalanceLocked = false }
         }
     }
 
@@ -1014,6 +1111,10 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         if dev.isFocusPointOfInterestSupported { dev.focusPointOfInterest = center }
         if dev.isExposurePointOfInterestSupported { dev.exposurePointOfInterest = center }
         dev.unlockForConfiguration()
+        ringLockGeneration += 1
+        ringLockActive = false
+        ringLockedExposure = false
+        ringLockedWhiteBalance = false
         unlockExposure()
         unlockFocus()
         unlockWhiteBalance()
@@ -1158,6 +1259,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         var snapshot = snapshot
         snapshot.camera.lens = lensInUse
         snapshot.camera.zoomFactor = lensZoom * Self.fullViewZoom(of: lensInUse)
+        snapshot.captureRotationAngle = Double(angle)
 
         let settings = makePhotoSettings()
         // Accept last: from here on the photo is taken, so only real photos use a number.
@@ -1359,7 +1461,11 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         )
     }
 
-    private func extractFloat32Depth(_ depthData: AVDepthData, motionSnapshot: MotionTelemetry) -> (Data, String)? {
+    private func extractFloat32Depth(
+        _ depthData: AVDepthData,
+        motionSnapshot: MotionTelemetry,
+        captureRotationAngle: Double
+    ) -> (Data, String)? {
         let converted = depthData.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32)
         let pb = converted.depthDataMap
         CVPixelBufferLockBaseAddress(pb, .readOnly)
@@ -1376,17 +1482,18 @@ final class PrecisionCameraController: NSObject, ObservableObject {
             packed.append(base.advanced(by: y * bpr).assumingMemoryBound(to: UInt8.self), count: rowBytes)
         }
 
-        var metaObj: [String: Any] = [
-            "width": w,
-            "height": h,
-            "is_filtered": converted.isDepthDataFiltered,
-            "accuracy": converted.depthDataAccuracy == .absolute ? "absolute" : "relative",
-        ]
-        for (k, v) in motionSnapshot.toJSONDictionary() {
-            metaObj[k] = v
-        }
+        let metaObj = CaptureTelemetry.depthMetadataDictionary(
+            width: w,
+            height: h,
+            isFiltered: converted.isDepthDataFiltered,
+            accuracy: converted.depthDataAccuracy == .absolute ? "absolute" : "relative",
+            captureRotationAngle: captureRotationAngle,
+            motion: motionSnapshot.toJSONDictionary()
+        )
         let metaData = try? JSONSerialization.data(withJSONObject: metaObj)
-        let metaStr = metaData.flatMap { String(data: $0, encoding: .utf8) } ?? "{\"width\":\(w),\"height\":\(h)}"
+        let fallbackOrientation = CaptureTelemetry.exifOrientation(forCaptureRotationAngle: captureRotationAngle)
+        let metaStr = metaData.flatMap { String(data: $0, encoding: .utf8) }
+            ?? "{\"width\":\(w),\"height\":\(h),\"orientation\":\(fallbackOrientation)}"
         return (packed, metaStr)
     }
 }
@@ -1419,7 +1526,13 @@ extension PrecisionCameraController: AVCapturePhotoCaptureDelegate {
             return
         }
 
-        let depth = photo.depthData.flatMap { extractFloat32Depth($0, motionSnapshot: snapshot.motion) }
+        let depth = photo.depthData.flatMap {
+            extractFloat32Depth(
+                $0,
+                motionSnapshot: snapshot.motion,
+                captureRotationAngle: snapshot.captureRotationAngle
+            )
+        }
         let data = photo.fileDataRepresentation()
         pipeline.update(photoID: photoID) { parts in
             if let depth {

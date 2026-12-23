@@ -505,5 +505,44 @@ check(projWithAutoScan.autoScan?.status == .waitingForArm && projWithAutoScan.au
       "ProjectDetail decodes session.auto_scan")
 check(projWithAutoScan != project(), "ProjectDetail equality tracks autoScan")
 
+// MARK: Calm usage_limit Paused CAD Job & HTTP 403 Capability Guidance
+let pausedJob = CadJob(json("""
+{
+  "id": "job_paused_1",
+  "scan_id": "scan_1",
+  "status": "paused",
+  "stage": "usage_limit",
+  "pause_reason": "usage_limit",
+  "can_resume": true,
+  "error": "AI provider usage or rate limit reached.",
+  "usage_limit": {
+    "provider": "Anthropic",
+    "model": "claude-opus-4-6",
+    "message": "5-hour usage limit reached",
+    "reset_hint": "Resets in ~2 hours",
+    "retry_after_seconds": 7200
+  }
+}
+"""))!
+check(pausedJob.status == .paused, "CadJob decodes paused status")
+check(pausedJob.isUsageLimitPaused, "CadJob recognizes usage_limit pause state")
+check(!pausedJob.isActive, "paused job is not active")
+check(pausedJob.canResume, "CadJob decodes can_resume")
+check(pausedJob.title == "Paused — usage limit reached", "calm paused title (not failed)")
+check(pausedJob.problemText == nil, "usage_limit pause suppresses scary failed problemText")
+check(pausedJob.usageLimitSummary?.contains("Your progress is saved") == true,
+      "usage_limit summary reassures progress is saved")
+check(pausedJob.usageLimitSummary?.contains("Resets in ~2 hours") == true,
+      "usage_limit summary includes reset_hint")
+
+let cad403Detail = "CAD execution from this paired device is off by default. Enable it in Studio → Paired Devices."
+check(CadErrorGuidance.isCadExecutionDisabled(status: 403, detail: cad403Detail),
+      "recognizes Studio default-OFF allow_cad_exec 403 response")
+check(!CadErrorGuidance.isCadExecutionDisabled(status: 401, detail: cad403Detail),
+      "401 unauthorized is not misclassified as allow_cad_exec")
+let friendly403 = CadErrorGuidance.friendlyMessage(status: 403, detail: cad403Detail)
+check(friendly403?.contains("Paired Devices") == true && friendly403?.contains("Allow CAD runs") == true,
+      "403 guidance points to Studio → Paired Devices → Allow CAD runs")
+
 print(failures == 0 ? "All checks passed" : "\(failures) checks FAILED")
 exit(failures == 0 ? 0 : 1)

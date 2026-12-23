@@ -27,6 +27,8 @@ struct PendingUpload: Codable, Identifiable, Equatable {
     let fields: [String: String]
     let files: [File]
     let createdAt: Date
+    /// Stored payload footprint in bytes for bounded disk-cap enforcement. Optional for legacy manifests.
+    var byteSize: Int64?
     /// Set when Studio refused the photo. It stays on the iPhone until the user decides what to do.
     var blockedReason: String?
 }
@@ -70,9 +72,19 @@ final class UploadQueue: ObservableObject {
     @Published private(set) var holdReason: String?
     /// Captures taken for a different Mac than the connected one.
     @Published private(set) var wrongStudioIds: Set<String> = []
+    /// Queued captures currently backing off / retrying after at least one transient failure.
+    @Published private(set) var retryingCount = 0
+    /// Oldest queued captures dropped to stay within the queue count or disk-byte cap.
+    @Published private(set) var droppedCount = 0
+    /// Total bytes stored across queued captures on disk.
+    @Published private(set) var totalDiskBytes: Int64 = 0
 
     var waitingCount: Int { items.count }
     var blockedItems: [PendingUpload] { items.filter { $0.blockedReason != nil } }
+
+    /// Strict default queue caps so offline scanning can never exhaust device storage or RAM.
+    static let defaultMaxQueuedCount = 120
+    static let defaultMaxDiskBytes: Int64 = 512 * 1024 * 1024
 
     /// Builds the request (URL + auth) for a capture. Called on the queue's own thread.
     var destination: ((PendingUpload) -> Destination)?
@@ -95,6 +107,8 @@ final class UploadQueue: ObservableObject {
 
     private let directory: URL
     private let urlSession: URLSession
+    private let maxQueuedCount: Int
+    private let maxDiskBytes: Int64
     private let work = DispatchQueue(label: "org.orbitscan.ios.uploads", qos: .userInitiated)
 
     // Everything below is used only on `work`.
@@ -102,13 +116,26 @@ final class UploadQueue: ObservableObject {
     private var attempts: [String: Attempt] = [:]
     private var inFlight: [String: URLSessionTask] = [:]
     private var restarting: Set<String> = []
+    private var droppedTotal = 0
     private var wakeUp: DispatchWorkItem?
 
-    init(directory: URL, urlSession: URLSession) {
+    init(
+        directory: URL,
+        urlSession: URLSession,
+        maxQueuedCount: Int = UploadQueue.defaultMaxQueuedCount,
+        maxDiskBytes: Int64 = UploadQueue.defaultMaxDiskBytes
+    ) {
         self.directory = directory
         self.urlSession = urlSession
-        work.sync { self.loadFromDisk() }
+        self.maxQueuedCount = max(1, maxQueuedCount)
+        self.maxDiskBytes = max(1, maxDiskBytes)
+        work.sync {
+            self.loadFromDisk()
+            self.enforceBounds(preservingId: nil)
+        }
         items = pending
+        droppedCount = droppedTotal
+        totalDiskBytes = pending.reduce(0) { $0 + ($1.byteSize ?? 0) }
     }
 
     static func defaultDirectory() -> URL {
@@ -136,6 +163,7 @@ final class UploadQueue: ObservableObject {
                     storedName: "file_\(index)"
                 )
             }
+            let attachmentBytes = attachments.reduce(Int64(0)) { $0 + Int64($1.data.count) }
             let item = PendingUpload(
                 id: UUID().uuidString.lowercased(),
                 kind: kind,
@@ -146,11 +174,13 @@ final class UploadQueue: ObservableObject {
                 fields: fields,
                 files: files,
                 createdAt: Date(),
+                byteSize: attachmentBytes,
                 blockedReason: nil
             )
             do {
                 try self.writeToDisk(item, attachments: attachments)
                 self.pending.append(item)
+                self.enforceBounds(preservingId: item.id)
                 self.publish()
                 self.sendNext()
                 DispatchQueue.main.async { completion(nil) }
@@ -210,6 +240,29 @@ final class UploadQueue: ObservableObject {
         }
     }
 
+    /// Cancel and clean up queued/in-flight captures (all, or only those belonging to `sessionId`).
+    func cancelPending(forSession sessionId: String? = nil) {
+        work.async {
+            let matchingIds = self.pending
+                .filter { sessionId == nil || $0.sessionId == sessionId }
+                .map(\.id)
+            for id in matchingIds {
+                self.inFlight[id]?.cancel()
+                self.remove(id)
+            }
+            self.publish()
+            self.sendNext()
+        }
+    }
+
+    /// Dismiss the dropped-items notice after the user has seen it.
+    func clearDroppedCount() {
+        work.async {
+            self.droppedTotal = 0
+            self.publish()
+        }
+    }
+
     // MARK: - Sending (on `work`)
 
     private func sendNext() {
@@ -257,7 +310,7 @@ final class UploadQueue: ObservableObject {
 
     private func start(_ item: PendingUpload, request baseRequest: URLRequest) {
         let boundary = "OrbitScan-\(UUID().uuidString)"
-        let bodyURL = FileManager.default.temporaryDirectory.appendingPathComponent("upload-\(UUID().uuidString)")
+        let bodyURL = FileManager.default.temporaryDirectory.appendingPathComponent("orbitscan-upload-body-\(UUID().uuidString)")
         do {
             try writeBody(for: item, boundary: boundary, to: bodyURL)
         } catch {
@@ -286,6 +339,10 @@ final class UploadQueue: ObservableObject {
 
     private func finish(_ item: PendingUpload, data: Data?, response: HTTPURLResponse?, error: Error?) {
         let wasRestarted = restarting.remove(item.id) != nil
+        guard pending.contains(where: { $0.id == item.id }) else {
+            attempts[item.id] = nil
+            return
+        }
         if let error {
             // Cancelled on purpose after a reconnect: send again straight away.
             if wasRestarted, (error as? URLError)?.code == .cancelled { return }
@@ -323,7 +380,10 @@ final class UploadQueue: ObservableObject {
         attempts[item.id] = attempt
 
         guard permanent || attempt.serverErrors >= Self.maxServerErrors,
-              let index = pending.firstIndex(where: { $0.id == item.id }) else { return }
+              let index = pending.firstIndex(where: { $0.id == item.id }) else {
+            publish()
+            return
+        }
         pending[index].blockedReason = reason
         try? writeManifest(pending[index])
         publish()
@@ -331,7 +391,52 @@ final class UploadQueue: ObservableObject {
 
     private func publish() {
         let snapshot = pending
-        DispatchQueue.main.async { self.items = snapshot }
+        let retrying = pending.reduce(0) { count, item in
+            guard item.blockedReason == nil, (attempts[item.id]?.failures ?? 0) > 0 else { return count }
+            return count + 1
+        }
+        let dropped = droppedTotal
+        let bytes = pending.reduce(Int64(0)) { $0 + itemByteSize($1) }
+        DispatchQueue.main.async {
+            self.items = snapshot
+            if self.retryingCount != retrying { self.retryingCount = retrying }
+            if self.droppedCount != dropped { self.droppedCount = dropped }
+            if self.totalDiskBytes != bytes { self.totalDiskBytes = bytes }
+        }
+    }
+
+    /// Enforce strict count and byte bounds by evicting oldest queued items (FIFO) and counting every drop.
+    private func enforceBounds(preservingId: String?) {
+        var total = pending.reduce(Int64(0)) { $0 + itemByteSize($1) }
+        while pending.count > maxQueuedCount || total > maxDiskBytes {
+            // Prefer evicting the oldest non-in-flight capture, and always evict older items before the newly added item.
+            let candidate =
+                pending.first(where: { $0.id != preservingId && inFlight[$0.id] == nil })
+                ?? pending.first(where: { $0.id != preservingId })
+                ?? pending.first(where: { inFlight[$0.id] == nil })
+                ?? pending.first
+            guard let victim = candidate else { break }
+            let victimBytes = itemByteSize(victim)
+            inFlight[victim.id]?.cancel()
+            remove(victim.id)
+            droppedTotal += 1
+            total = max(0, total - victimBytes)
+            // If even a single preserved item exceeds maxDiskBytes, we already evicted everything else.
+            if pending.count <= 1 && victim.id == preservingId { break }
+        }
+    }
+
+    private func itemByteSize(_ item: PendingUpload) -> Int64 {
+        if let stored = item.byteSize, stored >= 0 { return stored }
+        let base = folder(item.id)
+        var sum: Int64 = 0
+        for file in item.files {
+            let fileURL = base.appendingPathComponent(file.storedName)
+            if let size = try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+                sum += Int64(max(0, size))
+            }
+        }
+        return sum
     }
 
     // MARK: - Disk (on `work`)
@@ -355,11 +460,27 @@ final class UploadQueue: ObservableObject {
                 // The app closed while this was being written, so the capture was never reported as saved.
                 try? fm.removeItem(at: url)
             } else if let data = try? Data(contentsOf: url.appendingPathComponent(Self.manifestName)),
-                      let item = try? decoder.decode(PendingUpload.self, from: data) {
+                      var item = try? decoder.decode(PendingUpload.self, from: data) {
+                if item.byteSize == nil {
+                    item.byteSize = itemByteSize(item)
+                }
                 pending.append(item)
             }
         }
         pending.sort { $0.createdAt < $1.createdAt }
+        sweepStaleTemporaryBodies()
+    }
+
+    /// Clean up leftover multipart scratch files (`orbitscan-upload-body-*`) from an earlier crash or forced exit.
+    private func sweepStaleTemporaryBodies() {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory
+        guard let entries = try? fm.contentsOfDirectory(at: tmp, includingPropertiesForKeys: [.isRegularFileKey]) else { return }
+        for file in entries where file.lastPathComponent.hasPrefix("orbitscan-upload-body-") {
+            if (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+                try? fm.removeItem(at: file)
+            }
+        }
     }
 
     private func writeToDisk(_ item: PendingUpload, attachments: [UploadAttachment]) throws {

@@ -186,6 +186,144 @@ enum CalibrationIntrinsicsConverter {
     }
 }
 
+/// Validated Contract W3-B capture profile requested by OrbitScan Studio (`set_capture_profile`).
+enum CaptureProfileMode: String, CaseIterable, Equatable {
+    case standardRear1x = "standard_rear_1x"
+    case frontTrueDepthIR = "front_truedepth_ir"
+    case twoPassLidarMacro = "two_pass_lidar_macro"
+    case photometric4Led = "photometric_4led"
+
+    /// Canonical wire `sensor_mode` value reported in `device_status` and upload metadata.
+    var wireSensorMode: String {
+        self == .frontTrueDepthIR ? "frontTrueDepth" : "rear48MP"
+    }
+
+    /// Canonical `depth_source` string when depth data is captured under this profile.
+    var defaultDepthSource: String {
+        self == .frontTrueDepthIR ? "truedepth" : "lidar"
+    }
+}
+
+/// Validated `set_capture_profile` WebSocket command (Contract W3-B).
+struct CaptureProfileCommand: Equatable {
+    let profile: CaptureProfileMode
+    let lockAeWb: Bool
+
+    static func parse(wsPayload msg: [String: Any]) -> CaptureProfileCommand? {
+        guard let rawProfile = msg["profile"] as? String else { return nil }
+        let normalized = rawProfile.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let mode = CaptureProfileMode(rawValue: normalized) else { return nil }
+        let lockAeWb: Bool
+        if let explicit = msg["lock_ae_wb"] as? Bool {
+            lockAeWb = explicit
+        } else {
+            lockAeWb = (mode == .photometric4Led)
+        }
+        return CaptureProfileCommand(profile: mode, lockAeWb: lockAeWb)
+    }
+}
+
+/// Validated Contract W3-B per-shot metadata for `capture_photo` / `fire_shutter` commands.
+struct RemoteCaptureRequest: Equatable {
+    let shotId: String?
+    let fireAtServerMs: Double?
+    let ledMask: Int?
+    let psGroupId: String?
+    let lockAeWb: Bool?
+    let depthSource: String?
+
+    /// Returns true if the request requires thermal safety protection (TrueDepth IR or 4-LED PS burst).
+    var requiresStrictThermalGuard: Bool {
+        ledMask != nil || psGroupId != nil || depthSource == "truedepth"
+    }
+
+    static func normalizeDepthSource(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              trimmed == "truedepth" || trimmed == "lidar" else {
+            return nil
+        }
+        return trimmed
+    }
+
+    static func resolveDepthSource(requested: String?, isFrontTrueDepth: Bool, hasDepthData: Bool) -> String? {
+        if let explicit = normalizeDepthSource(requested) {
+            return explicit
+        }
+        guard hasDepthData else { return nil }
+        return isFrontTrueDepth ? "truedepth" : "lidar"
+    }
+
+    static func parse(wsPayload msg: [String: Any]) -> RemoteCaptureRequest? {
+        let rawShotId = (msg["pair_id"] as? String) ?? (msg["shot_id"] as? String)
+        let shotId: String?
+        if let rawShotId {
+            let trimmed = rawShotId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                shotId = nil
+            } else if ContinuousSweepConfig.isValidSweepId(trimmed) {
+                shotId = trimmed
+            } else {
+                return nil
+            }
+        } else {
+            shotId = nil
+        }
+
+        let fireAtServerMs: Double?
+        if let d = msg["fire_at_server_ms"] as? Double, d.isFinite {
+            fireAtServerMs = d
+        } else if let n = msg["fire_at_server_ms"] as? NSNumber, n.doubleValue.isFinite {
+            fireAtServerMs = n.doubleValue
+        } else {
+            fireAtServerMs = nil
+        }
+
+        let ledMask: Int?
+        if let rawMask = msg["led_mask"] {
+            if rawMask is NSNull {
+                ledMask = nil
+            } else if let i = rawMask as? Int {
+                guard (0...15).contains(i) else { return nil }
+                ledMask = i
+            } else if let n = rawMask as? NSNumber, !(rawMask is Bool) {
+                let i = n.intValue
+                guard (0...15).contains(i) else { return nil }
+                ledMask = i
+            } else {
+                return nil
+            }
+        } else {
+            ledMask = nil
+        }
+
+        let psGroupId: String?
+        if let rawGroup = msg["ps_group_id"] as? String {
+            let trimmed = rawGroup.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                psGroupId = nil
+            } else if ContinuousSweepConfig.isValidSweepId(trimmed) {
+                psGroupId = trimmed
+            } else {
+                return nil
+            }
+        } else {
+            psGroupId = nil
+        }
+
+        let lockAeWb = msg["lock_ae_wb"] as? Bool
+        let depthSource = normalizeDepthSource(msg["depth_source"] as? String)
+
+        return RemoteCaptureRequest(
+            shotId: shotId,
+            fireAtServerMs: fireAtServerMs,
+            ledMask: ledMask,
+            psGroupId: psGroupId,
+            lockAeWb: lockAeWb,
+            depthSource: depthSource
+        )
+    }
+}
+
 /// Pure Contract C `camera_meta` serializer shared by stop-and-go photos, continuous-sweep frames, and macOS tests.
 enum CameraMetadataContractC {
     static func attachContractCFields(
@@ -193,7 +331,10 @@ enum CameraMetadataContractC {
         calibrationIntrinsics: [[Double]]?,
         calibrationRefDims: [Double]?,
         captureTimestampMs: Int64?,
-        exposureSeconds: Double?
+        exposureSeconds: Double?,
+        depthSource: String? = nil,
+        ledMask: Int? = nil,
+        psGroupId: String? = nil
     ) {
         if let intrinsics = calibrationIntrinsics,
            CalibrationIntrinsicsConverter.isValidRowMajorIntrinsics(intrinsics) {
@@ -211,6 +352,15 @@ enum CameraMetadataContractC {
             let rounded = (validExp * 1_000_000.0).rounded() / 1_000_000.0
             dict["exposure_s"] = rounded > 0 ? rounded : validExp
         }
+        if let ds = RemoteCaptureRequest.normalizeDepthSource(depthSource) {
+            dict["depth_source"] = ds
+        }
+        if let mask = ledMask, (0...15).contains(mask) {
+            dict["led_mask"] = mask
+        }
+        if let gid = psGroupId, ContinuousSweepConfig.isValidSweepId(gid) {
+            dict["ps_group_id"] = gid
+        }
     }
 
     static func buildDictionary(
@@ -226,7 +376,10 @@ enum CameraMetadataContractC {
         calibrationIntrinsics: [[Double]]? = nil,
         calibrationRefDims: [Double]? = nil,
         captureTimestampMs: Int64? = nil,
-        exposureSeconds: Double? = nil
+        exposureSeconds: Double? = nil,
+        depthSource: String? = nil,
+        ledMask: Int? = nil,
+        psGroupId: String? = nil
     ) -> [String: Any] {
         var dict: [String: Any] = [
             "iso": round(Double(iso) * 10) / 10,
@@ -244,7 +397,10 @@ enum CameraMetadataContractC {
             calibrationIntrinsics: calibrationIntrinsics,
             calibrationRefDims: calibrationRefDims,
             captureTimestampMs: captureTimestampMs,
-            exposureSeconds: exposureSeconds ?? shutterSeconds
+            exposureSeconds: exposureSeconds ?? shutterSeconds,
+            depthSource: depthSource,
+            ledMask: ledMask,
+            psGroupId: psGroupId
         )
         return dict
     }
@@ -262,7 +418,10 @@ enum CameraMetadataContractC {
         calibrationIntrinsics: [[Double]]? = nil,
         calibrationRefDims: [Double]? = nil,
         captureTimestampMs: Int64? = nil,
-        exposureSeconds: Double? = nil
+        exposureSeconds: Double? = nil,
+        depthSource: String? = nil,
+        ledMask: Int? = nil,
+        psGroupId: String? = nil
     ) -> String? {
         let dict = buildDictionary(
             iso: iso,
@@ -277,7 +436,10 @@ enum CameraMetadataContractC {
             calibrationIntrinsics: calibrationIntrinsics,
             calibrationRefDims: calibrationRefDims,
             captureTimestampMs: captureTimestampMs,
-            exposureSeconds: exposureSeconds
+            exposureSeconds: exposureSeconds,
+            depthSource: depthSource,
+            ledMask: ledMask,
+            psGroupId: psGroupId
         )
         guard let data = try? JSONSerialization.data(withJSONObject: dict),
               let text = String(data: data, encoding: .utf8) else {

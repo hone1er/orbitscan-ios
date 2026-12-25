@@ -95,20 +95,34 @@ struct CaptureView: View {
         let torchAvailable: Bool
         let zoom: Double
         let stops: [Double]
+        let sensorMode: String
+        let trueDepthAvailable: Bool
+        let aeWbLocked: Bool
     }
 
     private var remoteControls: RemoteControls {
         RemoteControls(
-            torchEnabled: camera.torchEnabled, torchAvailable: camera.torchAvailable,
-            zoom: camera.zoomFactor, stops: camera.zoomStops.map(\.zoom)
+            torchEnabled: camera.torchEnabled,
+            torchAvailable: camera.torchAvailable,
+            zoom: camera.zoomFactor,
+            stops: camera.zoomStops.map(\.zoom),
+            sensorMode: camera.sensorMode.wireValue,
+            trueDepthAvailable: camera.trueDepthAvailable,
+            aeWbLocked: camera.aeWbLocked
         )
     }
 
     private func sendRemoteControls() {
         let now = remoteControls
         sync.sendCameraState(
-            resolution: camera.lastResolution, torchEnabled: now.torchEnabled, torchAvailable: now.torchAvailable,
-            zoomFactor: now.zoom, zoomStops: now.stops
+            resolution: camera.lastResolution,
+            torchEnabled: now.torchEnabled,
+            torchAvailable: now.torchAvailable,
+            zoomFactor: now.zoom,
+            zoomStops: now.stops,
+            sensorMode: now.sensorMode,
+            trueDepthAvailable: now.trueDepthAvailable,
+            aeWbLocked: now.aeWbLocked
         )
     }
 
@@ -199,6 +213,16 @@ struct CaptureView: View {
             }
             sync.onScheduledShutter = { shotId, skewMs, target in
                 triggerShutterCapture(shotId: shotId, skewMs: skewMs, target: target)
+            }
+            sync.onSetCaptureProfile = { command in
+                camera.applyCaptureProfile(command)
+                sendRemoteControls()
+            }
+            sync.onCapturePhotoRequest = { request, skewMs, target in
+                triggerShutterCapture(shotId: request.shotId, skewMs: skewMs, target: target, remoteMeta: request)
+            }
+            camera.onThermalAbort = { [weak syncRef] reason in
+                syncRef?.sendThermalAbortNotice(reason: reason)
             }
             sync.onStartContinuousSweep = { config, target in
                 camera.startContinuousSweep(
@@ -955,12 +979,17 @@ struct CaptureView: View {
     }
 
     /// `shotId` is Studio's name for a remote shot. Photos taken here get the camera's next number.
-    private func triggerShutterCapture(shotId: String?, skewMs: Double, target: CaptureTarget) {
+    private func triggerShutterCapture(
+        shotId: String?,
+        skewMs: Double,
+        target: CaptureTarget,
+        remoteMeta: RemoteCaptureRequest? = nil
+    ) {
         let syncRef = sync
         let onExposed: (() -> Void)? = shotId.map { remoteId in
             { [weak syncRef] in syncRef?.sendShutterCaptured(shotId: remoteId) }
         }
-        if focusStackEnabled {
+        if focusStackEnabled && remoteMeta == nil {
             camera.captureFocusBracket(shotId: shotId, started: photoStarted, exposed: onExposed) { name, imgs in
                 guard let name, let first = imgs.first else {
                     photoNotTaken()
@@ -978,7 +1007,7 @@ struct CaptureView: View {
                 }
             }
         } else {
-            camera.captureFullResolutionPhoto(shotId: shotId, started: photoStarted, exposed: onExposed) { name, payload in
+            camera.captureFullResolutionPhoto(shotId: shotId, remoteMeta: remoteMeta, started: photoStarted, exposed: onExposed) { name, payload in
                 guard let name, let payload else {
                     photoNotTaken()
                     return

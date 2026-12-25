@@ -115,6 +115,8 @@ final class AppModel: ObservableObject {
         sync.onRemoteZoomChange = nil
         sync.onStartContinuousSweep = nil
         sync.onStopContinuousSweep = nil
+        sync.onSetCaptureProfile = nil
+        sync.onCapturePhotoRequest = nil
         sync.onScheduledShutter = { [weak self] _, _, _ in
             Task { @MainActor in
                 guard let self else { return }

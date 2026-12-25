@@ -273,4 +273,87 @@ do {
     }
 }
 
+// 7. Contract W3-B: set_capture_profile parsing & wire sensor modes
+do {
+    let pStd = CaptureProfileCommand.parse(wsPayload: ["type": "set_capture_profile", "profile": "standard_rear_1x", "lock_ae_wb": false])
+    check(pStd == CaptureProfileCommand(profile: .standardRear1x, lockAeWb: false), "standard_rear_1x parses")
+    check(pStd?.profile.wireSensorMode == "rear48MP", "standard_rear_1x maps to rear48MP")
+
+    let pTd = CaptureProfileCommand.parse(wsPayload: ["type": "set_capture_profile", "profile": "front_truedepth_ir", "lock_ae_wb": true])
+    check(pTd == CaptureProfileCommand(profile: .frontTrueDepthIR, lockAeWb: true), "front_truedepth_ir parses")
+    check(pTd?.profile.wireSensorMode == "frontTrueDepth", "front_truedepth_ir maps to frontTrueDepth")
+    check(pTd?.profile.defaultDepthSource == "truedepth", "front_truedepth_ir defaultDepthSource is truedepth")
+
+    let pTwo = CaptureProfileCommand.parse(wsPayload: ["type": "set_capture_profile", "profile": "two_pass_lidar_macro", "lock_ae_wb": true])
+    check(pTwo == CaptureProfileCommand(profile: .twoPassLidarMacro, lockAeWb: true), "two_pass_lidar_macro parses")
+
+    // photometric_4led defaults lock_ae_wb to true when omitted
+    let pPs = CaptureProfileCommand.parse(wsPayload: ["type": "set_capture_profile", "profile": "photometric_4led"])
+    check(pPs == CaptureProfileCommand(profile: .photometric4Led, lockAeWb: true), "photometric_4led defaults lock_ae_wb=true")
+
+    check(CaptureProfileCommand.parse(wsPayload: ["profile": "unknown_profile"]) == nil, "unknown profile rejected")
+    check(CaptureProfileCommand.parse(wsPayload: [:]) == nil, "missing profile rejected")
+}
+
+// 8. Contract W3-B: capture_photo metadata parsing, depth_source resolution, and camera_meta serialization
+do {
+    let req = RemoteCaptureRequest.parse(wsPayload: [
+        "type": "capture_photo",
+        "pair_id": "ps_ring0_s004_l2",
+        "led_mask": 4,
+        "ps_group_id": "ring0_pose04",
+        "lock_ae_wb": true,
+        "depth_source": "lidar",
+    ])
+    check(req != nil, "valid Contract W3-B capture_photo payload parses")
+    if let req {
+        check(req.shotId == "ps_ring0_s004_l2", "shotId preserved")
+        check(req.ledMask == 4 && req.psGroupId == "ring0_pose04", "led_mask and ps_group_id preserved")
+        check(req.lockAeWb == true && req.depthSource == "lidar", "lock_ae_wb and depth_source preserved")
+        check(req.requiresStrictThermalGuard, "4-LED PS capture enables strict thermal guard")
+    }
+
+    // Invalid led_mask / path-traversal ps_group_id rejected
+    check(RemoteCaptureRequest.parse(wsPayload: ["led_mask": 16]) == nil, "led_mask > 15 rejected")
+    check(RemoteCaptureRequest.parse(wsPayload: ["led_mask": -1]) == nil, "led_mask < 0 rejected")
+    check(RemoteCaptureRequest.parse(wsPayload: ["ps_group_id": "../escape"]) == nil, "traversal ps_group_id rejected")
+    check(RemoteCaptureRequest.parse(wsPayload: ["pair_id": "bad/id"]) == nil, "slash pair_id rejected")
+
+    // Depth source resolution
+    check(RemoteCaptureRequest.resolveDepthSource(requested: nil, isFrontTrueDepth: true, hasDepthData: true) == "truedepth",
+          "front TrueDepth with depth resolves to truedepth")
+    check(RemoteCaptureRequest.resolveDepthSource(requested: nil, isFrontTrueDepth: false, hasDepthData: true) == "lidar",
+          "rear with depth resolves to lidar")
+    check(RemoteCaptureRequest.resolveDepthSource(requested: nil, isFrontTrueDepth: false, hasDepthData: false) == nil,
+          "no depth resolves to nil")
+    check(RemoteCaptureRequest.resolveDepthSource(requested: "truedepth", isFrontTrueDepth: false, hasDepthData: false) == "truedepth",
+          "explicit depth_source preserved")
+
+    // Contract W3-B camera_meta JSON output
+    let json = CameraMetadataContractC.buildJSONString(
+        iso: 125,
+        shutterSeconds: 0.002,
+        lensPosition: 0.5,
+        sensorMode: "frontTrueDepth",
+        isProRAW: false,
+        lidarAvailable: true,
+        resolution: "4032×3024",
+        zoomFactor: 1.0,
+        lens: "front",
+        captureTimestampMs: 1_735_000_555_000,
+        exposureSeconds: 0.002,
+        depthSource: "truedepth",
+        ledMask: 8,
+        psGroupId: "grp_td_01"
+    )
+    check(json != nil, "W3-B camera_meta JSON builds")
+    let obj = (try? JSONSerialization.jsonObject(with: Data(json!.utf8)) as? [String: Any]) ?? [:]
+    check((obj["sensor_mode"] as? String) == "frontTrueDepth", "camera_meta emits sensor_mode=frontTrueDepth")
+    check((obj["depth_source"] as? String) == "truedepth", "camera_meta emits depth_source=truedepth")
+    check((obj["led_mask"] as? Int) == 8, "camera_meta emits led_mask=8")
+    check((obj["ps_group_id"] as? String) == "grp_td_01", "camera_meta emits ps_group_id")
+    check((obj["iso"] as? Double) == 125.0, "camera_meta emits iso")
+    check((obj["exposure_s"] as? Double) == 0.002, "camera_meta emits exposure_s")
+}
+
 print("All continuous sweep & calibration checks passed")

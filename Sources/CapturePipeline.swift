@@ -12,6 +12,7 @@ struct CaptureParts {
     var calibrationRefDims: [Double]?
     var captureTimestampMs: Int64?
     var actualExposureSeconds: Double?
+    var actualISO: Float?
 
     var hasImage: Bool { processedImage != nil || rawImage != nil }
 }

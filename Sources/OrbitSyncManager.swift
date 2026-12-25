@@ -115,6 +115,9 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     /// Continuous-sweep lifecycle hooks (invoked on the main thread).
     var onStartContinuousSweep: ((ContinuousSweepConfig, CaptureTarget) -> Void)?
     var onStopContinuousSweep: ((String, ContinuousSweepLifecycle.StopReason) -> Void)?
+    /// Contract W3-B capture profile & per-shot 4-LED/TrueDepth metadata hooks.
+    var onSetCaptureProfile: ((CaptureProfileCommand) -> Void)?
+    var onCapturePhotoRequest: ((RemoteCaptureRequest, Double, CaptureTarget) -> Void)?
     /// Every message Studio sends about the open project, on the main thread.
     let studioEvents = PassthroughSubject<(type: String, message: JSON), Never>()
 
@@ -196,6 +199,9 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     private var lastTorchAvailable = false
     private var lastZoomFactor = 1.0
     private var lastZoomStops: [Double] = []
+    private var lastSensorModeWire = "rear48MP"
+    private var lastTrueDepthAvailable = false
+    private var lastAeWbLocked = false
     private var cameraStateWork: DispatchWorkItem?
     private let lock = NSLock()
 
@@ -1561,6 +1567,9 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             "ready": cameraIsOpen,
             "supports_continuous_sweep": true,
             "continuous_sweep_active": activeContinuousSweepId != nil,
+            "sensor_mode": lastSensorModeWire,
+            "truedepth_available": lastTrueDepthAvailable,
+            "ae_wb_locked": lastAeWbLocked,
             "pending_uploads": uploads.waitingCount,
             "torch_enabled": lastTorchEnabled,
             "torch_available": lastTorchAvailable,
@@ -1643,16 +1652,25 @@ final class OrbitSyncManager: NSObject, ObservableObject {
 
     private static func twoDecimals(_ value: Double) -> Double { (value * 100).rounded() / 100 }
 
-    /// Tell Studio how the light and zoom are set. Pinching changes the zoom many times a second, so the
-    /// newest state goes out about seven times a second at most.
+    /// Tell Studio how the light, zoom, sensor mode, TrueDepth availability, and AE/WB lock are set.
     func sendCameraState(
-        resolution: String, torchEnabled: Bool, torchAvailable: Bool, zoomFactor: Double, zoomStops: [Double]
+        resolution: String,
+        torchEnabled: Bool,
+        torchAvailable: Bool,
+        zoomFactor: Double,
+        zoomStops: [Double],
+        sensorMode: String? = nil,
+        trueDepthAvailable: Bool? = nil,
+        aeWbLocked: Bool? = nil
     ) {
         lastReportedResolution = resolution
         lastTorchEnabled = torchEnabled
         lastTorchAvailable = torchAvailable
         if zoomFactor.isFinite { lastZoomFactor = zoomFactor }
         lastZoomStops = zoomStops.filter(\.isFinite)
+        if let sensorMode, !sensorMode.isEmpty { lastSensorModeWire = sensorMode }
+        if let trueDepthAvailable { lastTrueDepthAvailable = trueDepthAvailable }
+        if let aeWbLocked { lastAeWbLocked = aeWbLocked }
         guard cameraStateWork == nil else { return }
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
@@ -1661,6 +1679,20 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         }
         cameraStateWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+    }
+
+    /// Notify Studio when a thermal-state safety abort stops TrueDepth IR or a 4-LED burst.
+    func sendThermalAbortNotice(reason: String) {
+        let work = {
+            guard self.isConnected else { return }
+            self.sendJSON([
+                "type": "thermal_abort",
+                "reason": reason,
+                "sensor_mode": self.lastSensorModeWire,
+            ])
+            self.sendStatus(resolution: self.lastReportedResolution)
+        }
+        if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
     }
 
     // MARK: - Uploads (48MP HEIF + LiDAR Depth + Motion Telemetry)
@@ -1673,7 +1705,13 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         target: CaptureTarget,
         sweepId: String? = nil,
         ringIndex: Int? = nil,
-        armDeg: Double? = nil
+        armDeg: Double? = nil,
+        sensorMode: String? = nil,
+        depthSource: String? = nil,
+        ledMask: Int? = nil,
+        psGroupId: String? = nil,
+        exposureSeconds: Double? = nil,
+        iso: Double? = nil
     ) {
         var fields = [
             "camera_role": "single",
@@ -1689,6 +1727,27 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         }
         if let armDeg, armDeg.isFinite {
             fields["arm_deg"] = String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), armDeg)
+        }
+        let resolvedSensorMode = sensorMode ?? payload.sensorMode
+        if let resolvedSensorMode, !resolvedSensorMode.isEmpty {
+            fields["sensor_mode"] = resolvedSensorMode
+        }
+        let resolvedDepthSource = RemoteCaptureRequest.normalizeDepthSource(depthSource ?? payload.depthSource)
+        if let resolvedDepthSource {
+            fields["depth_source"] = resolvedDepthSource
+        }
+        if let resolvedLedMask = ledMask ?? payload.ledMask, (0...15).contains(resolvedLedMask) {
+            fields["led_mask"] = String(resolvedLedMask)
+        }
+        if let resolvedPsGroupId = psGroupId ?? payload.psGroupId, ContinuousSweepConfig.isValidSweepId(resolvedPsGroupId) {
+            fields["ps_group_id"] = resolvedPsGroupId
+        }
+        if let resolvedExp = exposureSeconds ?? payload.exposureSeconds,
+           let validExp = CalibrationIntrinsicsConverter.validExposureSeconds(resolvedExp) {
+            fields["exposure_s"] = String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), validExp)
+        }
+        if let resolvedIso = iso ?? payload.iso, resolvedIso.isFinite, resolvedIso > 0 {
+            fields["iso"] = String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), resolvedIso)
         }
         fields["motion_meta"] = payload.motionMeta
         fields["camera_meta"] = payload.cameraMeta
@@ -1937,17 +1996,48 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             DispatchQueue.main.async {
                 self.liveViewEnabled = enabled && self.isConnected
             }
+        } else if type == "set_capture_profile" {
+            if let cmd = CaptureProfileCommand.parse(wsPayload: msg) {
+                DispatchQueue.main.async {
+                    self.onSetCaptureProfile?(cmd)
+                }
+            }
+        } else if type == "capture_photo" {
+            if let req = RemoteCaptureRequest.parse(wsPayload: msg) {
+                let target = DispatchQueue.main.sync { self.captureTarget() }
+                if let fireAtServerMs = req.fireAtServerMs {
+                    let targetLocalMs = fireAtServerMs - currentClockOffsetMs
+                    let delaySec = max(0.0, (targetLocalMs - Date().timeIntervalSince1970 * 1000.0) / 1000.0)
+                    DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + delaySec) { [weak self] in
+                        guard let self = self else { return }
+                        let actualServerMs = Date().timeIntervalSince1970 * 1000.0 + self.currentClockOffsetMs
+                        self.onCapturePhotoRequest?(req, actualServerMs - fireAtServerMs, target)
+                    }
+                } else {
+                    DispatchQueue.main.async {
+                        self.onCapturePhotoRequest?(req, 0.0, target)
+                    }
+                }
+            }
         } else if type == "fire_shutter",
                   let shotId = msg["pair_id"] as? String,
                   let fireAtServerMs = msg["fire_at_server_ms"] as? Double {
             // Remember which scan this shot is for before waiting for the shutter moment.
             let target = DispatchQueue.main.sync { self.captureTarget() }
-            let targetLocalMs = fireAtServerMs - clockOffsetMs
+            let remoteReq = RemoteCaptureRequest.parse(wsPayload: msg)
+            let targetLocalMs = fireAtServerMs - currentClockOffsetMs
             let delaySec = max(0.0, (targetLocalMs - Date().timeIntervalSince1970 * 1000.0) / 1000.0)
             DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + delaySec) { [weak self] in
                 guard let self = self else { return }
-                let actualServerMs = Date().timeIntervalSince1970 * 1000.0 + self.clockOffsetMs
-                self.onScheduledShutter?(shotId, actualServerMs - fireAtServerMs, target)
+                let actualServerMs = Date().timeIntervalSince1970 * 1000.0 + self.currentClockOffsetMs
+                let skew = actualServerMs - fireAtServerMs
+                if let remoteReq,
+                   (remoteReq.ledMask != nil || remoteReq.psGroupId != nil || remoteReq.lockAeWb != nil || remoteReq.depthSource != nil),
+                   let handler = self.onCapturePhotoRequest {
+                    handler(remoteReq, skew, target)
+                } else {
+                    self.onScheduledShutter?(shotId, skew, target)
+                }
             }
         } else if type == "start_continuous_sweep" {
             if let config = ContinuousSweepConfig.parse(wsPayload: msg) {

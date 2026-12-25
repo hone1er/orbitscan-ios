@@ -16,6 +16,9 @@ enum CaptureSensorMode: String, CaseIterable, Identifiable {
 
     /// For the screen. The raw value is sent to Studio with each photo.
     var title: String { self == .rear48MP ? "Rear" : "Front TrueDepth" }
+
+    /// Canonical Contract W3-B wire token (`"rear48MP"` or `"frontTrueDepth"`).
+    var wireValue: String { self == .frontTrueDepth ? "frontTrueDepth" : "rear48MP" }
 }
 
 /// Device orientation and gravity vector captured from CoreMotion for photogrammetry alignment.
@@ -79,6 +82,10 @@ struct CameraCaptureMetadata {
     var calibrationRefDims: [Double]?
     var captureTimestampMs: Int64?
     var exposureSeconds: Double?
+    /// Contract W3-B per-shot metadata (TrueDepth/LiDAR depth source and 4-LED Photometric Stereo burst tags).
+    var depthSource: String?
+    var ledMask: Int?
+    var psGroupId: String?
 
     func toJSONString() -> String? {
         CameraMetadataContractC.buildJSONString(
@@ -94,7 +101,10 @@ struct CameraCaptureMetadata {
             calibrationIntrinsics: calibrationIntrinsics,
             calibrationRefDims: calibrationRefDims,
             captureTimestampMs: captureTimestampMs,
-            exposureSeconds: exposureSeconds
+            exposureSeconds: exposureSeconds,
+            depthSource: depthSource,
+            ledMask: ledMask,
+            psGroupId: psGroupId
         )
     }
 }
@@ -108,6 +118,12 @@ struct CapturedPhotoPayload {
     let depthMeta: String?
     let motionMeta: String?
     let cameraMeta: String?
+    var sensorMode: String? = nil
+    var depthSource: String? = nil
+    var ledMask: Int? = nil
+    var psGroupId: String? = nil
+    var exposureSeconds: Double? = nil
+    var iso: Double? = nil
 }
 
 /// A short message for the viewfinder.
@@ -122,9 +138,16 @@ struct CameraNotice: Equatable {
 final class PrecisionCameraController: NSObject, ObservableObject {
     @Published var isRunning = false
     @Published var sensorMode: CaptureSensorMode = .rear48MP
+    /// Active Studio capture profile (Contract W3-B).
+    @Published private(set) var activeCaptureProfile: CaptureProfileMode = .standardRear1x
+    /// Hardware availability of `.builtInTrueDepthCamera` (AVFoundation depth only; zero biometric APIs).
+    @Published private(set) var trueDepthAvailable: Bool = PrecisionCameraController.frontHasTrueDepth
     @Published var exposureLocked = false
     @Published var focusLocked = false
     @Published var whiteBalanceLocked = false
+    var aeWbLocked: Bool { exposureLocked && whiteBalanceLocked }
+    /// Called on the main thread when `.serious`/`.critical` thermal state aborts TrueDepth IR or a 4-LED burst.
+    var onThermalAbort: ((String) -> Void)?
     /// Automatically locks exposure and white balance when an auto-turntable scan ring begins,
     /// keeping lighting and color consistent across rings and unlocking cleanly when the scan ends.
     @Published var lockExposureAndWBForRings: Bool = {
@@ -313,6 +336,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         return lenses
     }()
     private static let rearHasLiDAR = AVCaptureDevice.default(.builtInLiDARDepthCamera, for: .video, position: .back) != nil
+    private static let frontHasTrueDepth = AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front) != nil
     private static func fullViewZoom(of lens: CameraLens) -> Double { rearLensZooms[lens] ?? 1 }
 
     private var fullPhotoDimensions: CMVideoDimensions?
@@ -365,6 +389,20 @@ final class PrecisionCameraController: NSObject, ObservableObject {
             let state = ProcessInfo.processInfo.thermalState
             if state == .serious || state == .critical {
                 self?.stopContinuousSweep(reason: .thermalThrottled)
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if self.sensorMode == .frontTrueDepth
+                        || self.activeCaptureProfile == .frontTrueDepthIR
+                        || self.activeCaptureProfile == .photometric4Led {
+                        self.activeCaptureProfile = .standardRear1x
+                        self.unlockRingExposureAndWhiteBalance()
+                        self.lastStatus = "Thermal limit reached — switched to safe standard mode"
+                        if self.sensorMode == .frontTrueDepth {
+                            self.configure(mode: .rear48MP)
+                        }
+                        self.onThermalAbort?("thermal_serious")
+                    }
+                }
             }
         }
         sessionObservers = [interruptObs, thermalObs]
@@ -1253,37 +1291,156 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         }
     }
 
-    /// Capture a single full-resolution 48MP HEIF (or ProRAW pipeline HEIF) photo with optional LiDAR depth + motion telemetry.
+    /// Applies a Studio Contract W3-B capture profile (`standard_rear_1x`, `front_truedepth_ir`,
+    /// `two_pass_lidar_macro`, or `photometric_4led`) with `.serious`/`.critical` thermal safety guard.
+    /// TrueDepth uses ONLY `AVCaptureDevice.default(.builtInTrueDepthCamera, ...)` + `AVDepthData`.
+    func applyCaptureProfile(_ command: CaptureProfileCommand) {
+        onMain {
+            let thermal = ProcessInfo.processInfo.thermalState
+            if (thermal == .serious || thermal == .critical),
+               (command.profile == .frontTrueDepthIR || command.profile == .photometric4Led) {
+                self.lastStatus = "Thermal limit reached — \(command.profile.rawValue) aborted"
+                self.onThermalAbort?("thermal_serious")
+                return
+            }
+
+            if command.profile == .frontTrueDepthIR {
+                guard Self.frontHasTrueDepth else {
+                    self.lastStatus = "Front TrueDepth camera unavailable on this device"
+                    return
+                }
+                self.activeCaptureProfile = .frontTrueDepthIR
+                self.depthCaptureEnabled = true
+                let needsSwitch = self.sensorMode != .frontTrueDepth
+                if needsSwitch {
+                    self.configure(mode: .frontTrueDepth)
+                }
+                if command.lockAeWb {
+                    self.applyProfileAeWbLock(afterSwitchDelay: needsSwitch ? 0.55 : 0.0)
+                } else {
+                    self.unlockRingExposureAndWhiteBalance()
+                }
+                return
+            }
+
+            self.activeCaptureProfile = command.profile
+            let needsSwitch = self.sensorMode != .rear48MP
+            switch command.profile {
+            case .standardRear1x:
+                self.depthCaptureEnabled = Self.rearHasLiDAR
+                if needsSwitch {
+                    self.configure(mode: .rear48MP)
+                } else if self.activeLens != .wide || abs(self.currentLensZoom - 1.0) > 0.02 {
+                    self.setRemoteZoom(1.0)
+                }
+            case .twoPassLidarMacro:
+                self.depthCaptureEnabled = Self.rearHasLiDAR
+                if needsSwitch {
+                    self.configure(mode: .rear48MP)
+                }
+            case .photometric4Led:
+                self.depthCaptureEnabled = Self.rearHasLiDAR
+                if needsSwitch {
+                    self.configure(mode: .rear48MP)
+                }
+            case .frontTrueDepthIR:
+                break
+            }
+
+            if command.lockAeWb {
+                self.applyProfileAeWbLock(afterSwitchDelay: needsSwitch ? 0.55 : 0.0)
+            } else {
+                self.unlockRingExposureAndWhiteBalance()
+            }
+        }
+    }
+
+    /// Locks AE and WB cleanly for 4-LED photometric bursts or locked capture profiles.
+    private func applyProfileAeWbLock(afterSwitchDelay delay: TimeInterval) {
+        let performLock = { [weak self] in
+            guard let self, let dev = self.activeDevice else { return }
+            do {
+                try dev.lockForConfiguration()
+                defer { dev.unlockForConfiguration() }
+                if dev.isExposureModeSupported(.locked) {
+                    dev.exposureMode = .locked
+                    self.exposureLocked = true
+                    self.ringLockedExposure = true
+                }
+                if dev.isWhiteBalanceModeSupported(.locked) {
+                    let safeGains = self.clampedWhiteBalanceGains(dev.deviceWhiteBalanceGains, for: dev)
+                    dev.setWhiteBalanceModeLocked(with: safeGains, completionHandler: nil)
+                    self.whiteBalanceLocked = true
+                    self.ringLockedWhiteBalance = true
+                }
+                self.ringLockActive = self.ringLockedExposure || self.ringLockedWhiteBalance
+                self.syncLiveCameraReadouts()
+            } catch {
+                self.lastStatus = "AE/WB lock error: \(error.localizedDescription)"
+            }
+        }
+        if delay > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: performLock)
+        } else {
+            performLock()
+        }
+    }
+
+    /// Capture a single full-resolution 48MP HEIF (or ProRAW pipeline HEIF) photo with optional LiDAR/TrueDepth depth + motion telemetry.
     /// The next photo can be taken as soon as this one is exposed, while it is still being saved.
     /// `shotId` is the name Studio gave the shot; without one, an accepted photo gets the next number.
     /// `started` runs on the main queue only when the camera really takes the photo, never for a refused press.
     /// `completion` gets the name of the photo, and no payload when there is no photo.
     func captureFullResolutionPhoto(
         shotId: String? = nil,
+        remoteMeta: RemoteCaptureRequest? = nil,
         started: (() -> Void)? = nil,
         exposed: (() -> Void)? = nil,
         completion: @escaping (_ shotId: String?, _ payload: CapturedPhotoPayload?) -> Void
     ) {
-        takePhoto(shotId: shotId, inBracket: false, started: started, exposed: exposed, completion: completion)
+        takePhoto(shotId: shotId, remoteMeta: remoteMeta, inBracket: false, started: started, exposed: exposed, completion: completion)
     }
 
     private func takePhoto(
         shotId: String?,
+        remoteMeta: RemoteCaptureRequest? = nil,
         inBracket: Bool,
         started: (() -> Void)?,
         exposed: (() -> Void)? = nil,
         completion: @escaping (_ shotId: String?, _ payload: CapturedPhotoPayload?) -> Void
     ) {
+        let thermal = ProcessInfo.processInfo.thermalState
+        if (thermal == .serious || thermal == .critical),
+           (sensorMode == .frontTrueDepth || activeCaptureProfile == .frontTrueDepthIR || activeCaptureProfile == .photometric4Led || remoteMeta?.requiresStrictThermalGuard == true) {
+            onMain {
+                self.lastStatus = "Thermal limit reached — capture aborted"
+                self.onThermalAbort?("thermal_serious")
+            }
+            completion(nil, nil)
+            return
+        }
+
+        if let reqLock = remoteMeta?.lockAeWb {
+            if reqLock && !(exposureLocked && whiteBalanceLocked) {
+                onMain { self.applyProfileAeWbLock(afterSwitchDelay: 0.0) }
+            } else if !reqLock && ringLockActive {
+                onMain { self.unlockRingExposureAndWhiteBalance() }
+            }
+        }
+
         let snapshot = CaptureSnapshot(
             motion: motion,
             camera: CameraCaptureMetadata(
                 iso: currentISO,
                 shutterSeconds: currentShutterSeconds,
                 lensPosition: currentLensPosition,
-                sensorMode: sensorMode.rawValue,
+                sensorMode: sensorMode.wireValue,
                 isProRAW: useAppleProRAW && proRAWSupported,
                 lidarAvailable: lidarAvailable,
-                resolution: lastResolution
+                resolution: lastResolution,
+                depthSource: remoteMeta?.depthSource,
+                ledMask: remoteMeta?.ledMask,
+                psGroupId: remoteMeta?.psGroupId
             )
         )
         // Close the shutter now, so a quick second tap waits for the answer to this one.
@@ -1688,7 +1845,8 @@ final class PrecisionCameraController: NSObject, ObservableObject {
                 if lockedISO.isFinite && lockedISO > 0 {
                     self.currentISO = lockedISO
                 }
-                self.lastStatus = "Continuous Sweep · Ring \(config.ringIndex + 1)/\(config.totalRings)"
+                let displayRing = max(1, min(config.totalRings, config.ringIndex > 0 ? config.ringIndex : 1))
+                self.lastStatus = "Continuous Sweep · Ring \(displayRing)/\(config.totalRings)"
             }
         }
     }
@@ -1937,11 +2095,18 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         }
 
         let cameraState = shared.withLockUnchecked { ($0.currentLens, $0.currentZoomFactor) }
+        let isFrontTD = (cameraState.0 == .front)
+        let resolvedDepthSource = RemoteCaptureRequest.resolveDepthSource(
+            requested: nil,
+            isFrontTrueDepth: isFrontTD,
+            hasDepthData: depthData != nil
+        )
+        let sensorWire = isFrontTD ? CaptureSensorMode.frontTrueDepth.wireValue : CaptureSensorMode.rear48MP.wireValue
         let cameraMeta = CameraCaptureMetadata(
             iso: isoVal,
             shutterSeconds: validExposure ?? (1.0 / 2000.0),
             lensPosition: lensPos,
-            sensorMode: CaptureSensorMode.rear48MP.rawValue,
+            sensorMode: sensorWire,
             isProRAW: false,
             lidarAvailable: depthData != nil,
             resolution: "\(pixW)×\(pixH)",
@@ -1950,7 +2115,8 @@ final class PrecisionCameraController: NSObject, ObservableObject {
             calibrationIntrinsics: calMeta.intrinsics,
             calibrationRefDims: calMeta.refDims,
             captureTimestampMs: captureMs,
-            exposureSeconds: validExposure
+            exposureSeconds: validExposure,
+            depthSource: resolvedDepthSource
         )
 
         // Encode outside the camera callback queue inside an autoreleasepool to bound peak RAM.
@@ -2011,7 +2177,13 @@ final class PrecisionCameraController: NSObject, ObservableObject {
                     depthBin: depthTuple?.0,
                     depthMeta: depthTuple?.1,
                     motionMeta: job.motion.toJSONString(),
-                    cameraMeta: cameraMeta.toJSONString()
+                    cameraMeta: cameraMeta.toJSONString(),
+                    sensorMode: sensorWire,
+                    depthSource: resolvedDepthSource,
+                    ledMask: nil,
+                    psGroupId: nil,
+                    exposureSeconds: validExposure,
+                    iso: isoVal.isFinite && isoVal > 0 ? Double(isoVal) : nil
                 )
                 DispatchQueue.main.async {
                     if self.isContinuousSweepActive {
@@ -2127,6 +2299,16 @@ extension PrecisionCameraController: AVCapturePhotoCaptureDelegate {
             CalibrationIntrinsicsConverter.validExposureSeconds(CMTimeGetSeconds($0.exposureDuration))
         } ?? CalibrationIntrinsicsConverter.validExposureSeconds(snapshot.camera.shutterSeconds)
         let resolvedExposure = exifExposure ?? fallbackExposure
+        let exifISO: Float? = {
+            if let exif = photo.metadata[kCGImagePropertyExifDictionary as String] as? [String: Any],
+               let ratings = exif[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber],
+               let first = ratings.first,
+               first.floatValue.isFinite, first.floatValue > 0 {
+                return first.floatValue
+            }
+            return nil
+        }()
+        let resolvedISO = exifISO ?? activeDevice.flatMap { ($0.iso.isFinite && $0.iso > 0) ? $0.iso : nil }
         let fallbackTimestampMs = snapshot.camera.captureTimestampMs ?? currentServerAlignedTimestampMs()
 
         let data = photo.fileDataRepresentation()
@@ -2146,6 +2328,9 @@ extension PrecisionCameraController: AVCapturePhotoCaptureDelegate {
             }
             if let resolvedExposure {
                 parts.actualExposureSeconds = resolvedExposure
+            }
+            if let resolvedISO {
+                parts.actualISO = resolvedISO
             }
             guard let data else { return }
             if photo.isRawPhoto {
@@ -2188,6 +2373,32 @@ extension PrecisionCameraController: AVCapturePhotoCaptureDelegate {
         if let actualExposure = parts.actualExposureSeconds {
             camera.exposureSeconds = actualExposure
         }
+        let effectiveISO = parts.actualISO ?? camera.iso
+        let isFrontTD = (camera.lens == .front || camera.sensorMode == CaptureSensorMode.frontTrueDepth.wireValue)
+        let resolvedDepthSource = RemoteCaptureRequest.resolveDepthSource(
+            requested: camera.depthSource,
+            isFrontTrueDepth: isFrontTD,
+            hasDepthData: parts.depthBin != nil
+        )
+        camera.depthSource = resolvedDepthSource
+        let resolvedCamera = CameraCaptureMetadata(
+            iso: effectiveISO,
+            shutterSeconds: camera.shutterSeconds,
+            lensPosition: camera.lensPosition,
+            sensorMode: camera.sensorMode,
+            isProRAW: camera.isProRAW,
+            lidarAvailable: camera.lidarAvailable,
+            resolution: camera.resolution,
+            zoomFactor: camera.zoomFactor,
+            lens: camera.lens,
+            calibrationIntrinsics: camera.calibrationIntrinsics,
+            calibrationRefDims: camera.calibrationRefDims,
+            captureTimestampMs: camera.captureTimestampMs,
+            exposureSeconds: camera.exposureSeconds,
+            depthSource: resolvedDepthSource,
+            ledMask: camera.ledMask,
+            psGroupId: camera.psGroupId
+        )
         return CapturedPhotoPayload(
             imageData: imageData,
             fileExtension: isProcessed ? "heic" : "dng",
@@ -2195,7 +2406,13 @@ extension PrecisionCameraController: AVCapturePhotoCaptureDelegate {
             depthBin: parts.depthBin,
             depthMeta: parts.depthMeta,
             motionMeta: finished.snapshot.motion.toJSONString(),
-            cameraMeta: camera.toJSONString()
+            cameraMeta: resolvedCamera.toJSONString(),
+            sensorMode: resolvedCamera.sensorMode,
+            depthSource: resolvedDepthSource,
+            ledMask: resolvedCamera.ledMask,
+            psGroupId: resolvedCamera.psGroupId,
+            exposureSeconds: resolvedCamera.exposureSeconds ?? resolvedCamera.shutterSeconds,
+            iso: effectiveISO.isFinite && effectiveISO > 0 ? Double(effectiveISO) : nil
         )
     }
 }

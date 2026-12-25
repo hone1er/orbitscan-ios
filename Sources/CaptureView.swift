@@ -67,12 +67,12 @@ struct CaptureView: View {
 
     /// Photos can be taken while Studio is away: they are saved here and sent later.
     private var canCapture: Bool {
-        !sync.sessionId.isEmpty && !camera.isCapturingBracket && !camera.isShutterBusy && !camera.isSwitchingLens
+        !sync.sessionId.isEmpty && !camera.isCapturingBracket && !camera.isContinuousSweepActive && !camera.isShutterBusy && !camera.isSwitchingLens
     }
 
     /// The shutter's look. Unlike `canCapture` it ignores the short exposure, so fast taps do not make it blink.
     private var shutterLooksReady: Bool {
-        !sync.sessionId.isEmpty && !camera.isCapturingBracket && !pipelineFull
+        !sync.sessionId.isEmpty && !camera.isCapturingBracket && !camera.isContinuousSweepActive && !pipelineFull
     }
 
     private var pipelineFull: Bool {
@@ -183,14 +183,46 @@ struct CaptureView: View {
             handleAutoScanRingLock(status)
         }
         .onChange(of: sync.sessionId) { _, _ in
+            camera.stopContinuousSweep(reason: .sessionChanged)
             camera.unlockRingExposureAndWhiteBalance()
         }
         .onDisappear {
+            camera.stopContinuousSweep(reason: .cameraClosed)
+            sync.stopContinuousSweep(reason: .cameraClosed)
             camera.unlockRingExposureAndWhiteBalance()
         }
         .onAppear {
+            let syncRef = sync
+            let uploadsRef = uploads
+            camera.clockOffsetProvider = { [weak syncRef] in
+                syncRef?.currentClockOffsetMs ?? 0
+            }
             sync.onScheduledShutter = { shotId, skewMs, target in
                 triggerShutterCapture(shotId: shotId, skewMs: skewMs, target: target)
+            }
+            sync.onStartContinuousSweep = { config, target in
+                camera.startContinuousSweep(
+                    config: config,
+                    target: target,
+                    pendingUploadCount: { [weak uploadsRef] in uploadsRef?.safePendingCount ?? 0 },
+                    onFrame: { shotId, payload, frameTarget, cfg in
+                        sync.uploadCapture(
+                            payload: payload,
+                            shotId: shotId,
+                            skewMs: 0,
+                            target: frameTarget,
+                            sweepId: cfg.sweepId,
+                            ringIndex: cfg.ringIndex,
+                            armDeg: cfg.armDeg
+                        )
+                    },
+                    onEnded: { sweepId, reason in
+                        sync.notifyContinuousSweepEnded(sweepId: sweepId, reason: reason)
+                    }
+                )
+            }
+            sync.onStopContinuousSweep = { _, reason in
+                camera.stopContinuousSweep(reason: reason)
             }
             // Studio shows its own guess until the real state comes back, also when the camera refuses.
             sync.onRemoteTorchChange = { enabled in

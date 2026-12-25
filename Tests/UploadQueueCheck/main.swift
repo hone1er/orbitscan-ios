@@ -12,10 +12,20 @@ final class FakeStudio: URLProtocol {
     nonisolated(unsafe) static var stored: [String: Int] = [:]
     nonisolated(unsafe) static var requests = 0
     nonisolated(unsafe) static var paths: [String] = []
+    nonisolated(unsafe) static var responseDelaySec: TimeInterval = 0
+    nonisolated(unsafe) static var activeRequests = 0
+    nonisolated(unsafe) static var peakConcurrentRequests = 0
 
-    static func reset(script: [Reply] = [], fallback: Reply = .ok) {
+    static func reset(script: [Reply] = [], fallback: Reply = .ok, delay: TimeInterval = 0) {
         lock.lock(); defer { lock.unlock() }
-        self.script = script; self.fallback = fallback; stored = [:]; requests = 0; paths = []
+        self.script = script
+        self.fallback = fallback
+        stored = [:]
+        requests = 0
+        paths = []
+        responseDelaySec = delay
+        activeRequests = 0
+        peakConcurrentRequests = 0
     }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -36,6 +46,11 @@ final class FakeStudio: URLProtocol {
 
         Self.lock.lock()
         Self.requests += 1
+        Self.activeRequests += 1
+        if Self.activeRequests > Self.peakConcurrentRequests {
+            Self.peakConcurrentRequests = Self.activeRequests
+        }
+        let delay = Self.responseDelaySec
         Self.paths.append(request.url!.path)
         let reply = Self.script.isEmpty ? Self.fallback : Self.script.removeFirst()
         switch reply {
@@ -44,13 +59,23 @@ final class FakeStudio: URLProtocol {
         }
         Self.lock.unlock()
 
-        switch reply {
-        case .offline, .lostReply:
-            client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
-        case .ok:
-            respond(200, #"{"id":"f_1"}"#)
-        case .status(let code):
-            respond(code, #"{"detail":"refused"}"#)
+        let finishRequest = {
+            Self.lock.lock()
+            Self.activeRequests = max(0, Self.activeRequests - 1)
+            Self.lock.unlock()
+            switch reply {
+            case .offline, .lostReply:
+                self.client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
+            case .ok:
+                self.respond(200, #"{"id":"f_1"}"#)
+            case .status(let code):
+                self.respond(code, #"{"detail":"refused"}"#)
+            }
+        }
+        if delay > 0 {
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + delay, execute: finishRequest)
+        } else {
+            finishRequest()
         }
     }
 
@@ -249,7 +274,32 @@ check(wait { cap1Queue.items.isEmpty && cap1Queue.retryingCount == 0 },
 try? FileManager.default.removeItem(at: evictInFlightRoot)
 try? FileManager.default.removeItem(at: retryRoot)
 
-// 7. If the photo can't be saved, the caller is told
+// 7. Bounded continuous-sweep upload concurrency (maxConcurrent = 6) & backpressure
+let sweepConfig = URLSessionConfiguration.ephemeral
+sweepConfig.protocolClasses = [FakeStudio.self]
+sweepConfig.httpMaximumConnectionsPerHost = UploadQueue.sweepMaxConcurrent
+let sweepSession = URLSession(configuration: sweepConfig)
+let sweepRoot = FileManager.default.temporaryDirectory.appendingPathComponent("orbitscan-sweep-conc-\(UUID().uuidString)")
+FakeStudio.reset(delay: 0.12)
+online = true
+let sweepQueue = UploadQueue(directory: sweepRoot, urlSession: sweepSession, maxQueuedCount: 16, maxDiskBytes: 1024 * 1024)
+sweepQueue.destination = { item in
+    .send(URLRequest(url: URL(string: "https://studio.local/api/sessions/\(item.sessionId)/upload")!))
+}
+check(sweepQueue.currentMaxConcurrent == UploadQueue.defaultMaxConcurrent, "default maxConcurrent is 2")
+sweepQueue.setMaxConcurrent(99)
+check(sweepQueue.currentMaxConcurrent == UploadQueue.sweepMaxConcurrent, "maxConcurrent clamps strictly to 6")
+add(sweepQueue, 12)
+check(wait(15) { sweepQueue.items.isEmpty }, "12 sweep frames uploaded cleanly at maxConcurrent=6")
+check(FakeStudio.stored.count == 12, "all 12 sweep frames stored once")
+check(FakeStudio.peakConcurrentRequests >= 4 && FakeStudio.peakConcurrentRequests <= UploadQueue.sweepMaxConcurrent,
+      "bounded sweep concurrency stayed within 4..6 (peak=\(FakeStudio.peakConcurrentRequests))")
+sweepQueue.setMaxConcurrent(UploadQueue.defaultMaxConcurrent)
+check(sweepQueue.currentMaxConcurrent == UploadQueue.defaultMaxConcurrent, "maxConcurrent restores cleanly to 2")
+check(sweepQueue.safePendingCount == 0, "safePendingCount reflects drained queue")
+try? FileManager.default.removeItem(at: sweepRoot)
+
+// 8. If the photo can't be saved, the caller is told
 try FileManager.default.removeItem(at: root)
 try Data().write(to: root)
 var failure: Error?

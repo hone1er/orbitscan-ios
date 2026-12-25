@@ -80,6 +80,12 @@ final class UploadQueue: ObservableObject {
     @Published private(set) var totalDiskBytes: Int64 = 0
 
     var waitingCount: Int { items.count }
+    /// Thread-safe count of queued captures (safe to read from camera capture queues for backpressure).
+    var safePendingCount: Int {
+        countLock.lock()
+        defer { countLock.unlock() }
+        return _safePendingCount
+    }
     var blockedItems: [PendingUpload] { items.filter { $0.blockedReason != nil } }
 
     /// Strict default queue caps so offline scanning can never exhaust device storage or RAM.
@@ -101,8 +107,12 @@ final class UploadQueue: ObservableObject {
     }
 
     private static let manifestName = "upload.json"
-    private static let maxConcurrent = 2
+    static let defaultMaxConcurrent = 2
+    static let sweepMaxConcurrent = 6
     private static let maxServerErrors = 8
+    private var maxConcurrentLimit = defaultMaxConcurrent
+    private let countLock = NSLock()
+    private var _safePendingCount = 0
     private static let maxSignInErrors = 3
 
     private let directory: URL
@@ -263,6 +273,21 @@ final class UploadQueue: ObservableObject {
         }
     }
 
+    /// Adjusts bounded concurrent uploads (clamped `1...sweepMaxConcurrent`), e.g. 6 during continuous sweep.
+    func setMaxConcurrent(_ limit: Int) {
+        let clamped = max(1, min(Self.sweepMaxConcurrent, limit))
+        work.async {
+            guard self.maxConcurrentLimit != clamped else { return }
+            self.maxConcurrentLimit = clamped
+            self.sendNext()
+        }
+    }
+
+    /// Current effective concurrent upload ceiling.
+    var currentMaxConcurrent: Int {
+        work.sync { maxConcurrentLimit }
+    }
+
     // MARK: - Sending (on `work`)
 
     private func sendNext() {
@@ -279,7 +304,7 @@ final class UploadQueue: ObservableObject {
                 wrongStudio.insert(item.id)
                 continue
             }
-            guard inFlight.count < Self.maxConcurrent else { continue }
+            guard inFlight.count < maxConcurrentLimit else { continue }
             let notBefore = attempts[item.id]?.notBefore ?? .distantPast
             if notBefore > Date() {
                 nextTry = min(nextTry ?? notBefore, notBefore)
@@ -391,6 +416,9 @@ final class UploadQueue: ObservableObject {
 
     private func publish() {
         let snapshot = pending
+        countLock.lock()
+        _safePendingCount = snapshot.count
+        countLock.unlock()
         let retrying = pending.reduce(0) { count, item in
             guard item.blockedReason == nil, (attempts[item.id]?.failures ?? 0) > 0 else { return count }
             return count + 1

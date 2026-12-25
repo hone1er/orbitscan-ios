@@ -93,6 +93,11 @@ jobs:
           swiftc Sources/ConnectionValidation.swift Tests/ConnectionCheck/main.swift -o "$RUNNER_TEMP/connection-check"
           "$RUNNER_TEMP/connection-check"
 
+      - name: Continuous sweep & calibration checks (row-major intrinsics, Contract C metadata, lifecycle)
+        run: |
+          swiftc Sources/ContinuousSweepSupport.swift Tests/ContinuousSweepCheck/main.swift -o "$RUNNER_TEMP/continuous-sweep-check"
+          "$RUNNER_TEMP/continuous-sweep-check"
+
       - name: Validate Info.plist
         run: plutil -lint Info.plist
 

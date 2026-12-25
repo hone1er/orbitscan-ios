@@ -7,6 +7,11 @@ struct CaptureParts {
     var rawImage: Data?
     var depthBin: Data?
     var depthMeta: String?
+    /// Contract C calibrated camera metadata populated from AVCapturePhoto / AVDepthData.
+    var calibrationIntrinsics: [[Double]]?
+    var calibrationRefDims: [Double]?
+    var captureTimestampMs: Int64?
+    var actualExposureSeconds: Double?
 
     var hasImage: Bool { processedImage != nil || rawImage != nil }
 }

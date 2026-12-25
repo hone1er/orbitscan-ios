@@ -53,6 +53,8 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     @Published private(set) var wantsConnection = false
     /// Studio asked this iPhone for a live camera view.
     @Published private(set) var liveViewEnabled = false
+    /// Active continuous-sweep identifier while a synchronized burst ring is running.
+    @Published private(set) var activeContinuousSweepId: String?
     /// False for older Studio versions, which have no live view.
     @Published private(set) var studioSupportsLiveView = false
     @Published private(set) var studioScanName: String?
@@ -110,6 +112,9 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     var onRemoteTorchChange: ((Bool) -> Void)?
     /// The zoom as the user reads it: 1 is the main camera's full view.
     var onRemoteZoomChange: ((Double) -> Void)?
+    /// Continuous-sweep lifecycle hooks (invoked on the main thread).
+    var onStartContinuousSweep: ((ContinuousSweepConfig, CaptureTarget) -> Void)?
+    var onStopContinuousSweep: ((String, ContinuousSweepLifecycle.StopReason) -> Void)?
     /// Every message Studio sends about the open project, on the main thread.
     let studioEvents = PassthroughSubject<(type: String, message: JSON), Never>()
 
@@ -123,6 +128,24 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     private static let autoConnectStorageKey = "org.orbitscan.ios.autoConnect.v1"
 
     private var _pinnedCertSHA256: String = ""
+    private var syncedClockOffsetMs: Double = 0
+    /// Thread-safe read of the latest NTP-style clock offset (ms) for camera-thread timestamps.
+    var currentClockOffsetMs: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return syncedClockOffsetMs
+    }
+
+    /// Server-clock-aligned Unix epoch milliseconds (`Int64`).
+    func serverAlignedTimestampMs() -> Int64 {
+        let nowSec = Date().timeIntervalSince1970
+        return CalibrationIntrinsicsConverter.serverAlignedCaptureTimestampMs(
+            localEpochSeconds: nowSec,
+            clockOffsetMs: currentClockOffsetMs
+        ) ?? Int64((nowSec * 1000.0).rounded())
+    }
+
+    private var sweepLifecycle = ContinuousSweepLifecycle()
     /// Dedicated session for WebSocket and lightweight API control calls.
     private var urlSession: URLSession!
     /// Separate session for heavy 48MP HEIF + LiDAR uploads so uploads never starve control/WS traffic.
@@ -195,7 +218,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         uploadConfig.httpCookieAcceptPolicy = .always
         uploadConfig.httpShouldSetCookies = true
         uploadConfig.httpCookieStorage = controlConfig.httpCookieStorage
-        uploadConfig.httpMaximumConnectionsPerHost = 2
+        uploadConfig.httpMaximumConnectionsPerHost = UploadQueue.sweepMaxConcurrent
         uploadConfig.timeoutIntervalForRequest = 30
         uploadConfig.timeoutIntervalForResource = 180
         uploadURLSession = URLSession(configuration: uploadConfig, delegate: self, delegateQueue: nil)
@@ -869,6 +892,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
 
     /// Ask iOS for a little more time to finish sending. Anything left is sent when the app is next opened.
     func appEnteredBackground() {
+        stopContinuousSweep(reason: .backgrounded)
         if wantsConnection { noteConnection("App left the screen or iPhone locked") }
         guard uploads.waitingCount > 0, backgroundTask == .invalid else { return }
         backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Send photos to Studio") { [weak self] in
@@ -941,6 +965,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     }
 
     private func closeSocket() {
+        stopContinuousSweep(reason: .disconnected)
         connectionAttempt += 1
         reconnectWork?.cancel()
         heartbeat?.invalidate()
@@ -1236,6 +1261,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
 
     private func setProject(_ id: String) {
         guard id != sessionId, Self.encodedSessionPathSegment(id) != nil else { return }
+        stopContinuousSweep(reason: .sessionChanged)
         sessionId = id
         sessionFrameCount = 0
         onProjectChange?(id)
@@ -1321,7 +1347,12 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         studioSupportsLiveView = false
         studioScanName = nil
         statusMessage = "Connected · Syncing clock…"
-        sendJSON(["type": "hello", "supports_live_view": true, "instance_id": instanceId])
+        sendJSON([
+            "type": "hello",
+            "supports_live_view": true,
+            "supports_continuous_sweep": true,
+            "instance_id": instanceId,
+        ])
         sendStatus(resolution: lastReportedResolution)
         runClockSyncBurst()
         if let base = activeBase {
@@ -1509,6 +1540,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         didSet {
             guard cameraIsOpen != oldValue else { return }
             if !cameraIsOpen {
+                stopContinuousSweep(reason: .cameraClosed)
                 // Nothing to control any more, and closing the camera turns its light off.
                 cameraStateWork?.cancel()
                 cameraStateWork = nil
@@ -1527,12 +1559,86 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             "clock_offset_ms": round(clockOffsetMs * 10) / 10,
             "resolution": resolution,
             "ready": cameraIsOpen,
+            "supports_continuous_sweep": true,
+            "continuous_sweep_active": activeContinuousSweepId != nil,
             "pending_uploads": uploads.waitingCount,
             "torch_enabled": lastTorchEnabled,
             "torch_available": lastTorchAvailable,
             "zoom_factor": Self.twoDecimals(lastZoomFactor),
             "zoom_stops": lastZoomStops.map(Self.twoDecimals),
         ])
+    }
+
+    // MARK: - Continuous Sweep Lifecycle (Main Thread)
+
+    private func startContinuousSweepFromRemote(_ config: ContinuousSweepConfig) {
+        guard isConnected, !sessionId.isEmpty else {
+            uploads.setMaxConcurrent(UploadQueue.defaultMaxConcurrent)
+            return
+        }
+        let thermal = ProcessInfo.processInfo.thermalState
+        let isThermalSafe = (thermal != .serious && thermal != .critical)
+        let result = sweepLifecycle.start(config, isThermalSafe: isThermalSafe, isCameraOpen: cameraIsOpen)
+        if let replaced = result.replacedSweepId {
+            onStopContinuousSweep?(replaced, .replaced)
+        }
+        guard result.started else {
+            activeContinuousSweepId = nil
+            uploads.setMaxConcurrent(UploadQueue.defaultMaxConcurrent)
+            let reason = (result.refusalReason ?? .cameraClosed).rawValue
+            sendJSON([
+                "type": "continuous_sweep_stopped",
+                "sweep_id": config.sweepId,
+                "reason": reason,
+            ])
+            sendStatus(resolution: lastReportedResolution)
+            return
+        }
+        activeContinuousSweepId = config.sweepId
+        uploads.setMaxConcurrent(UploadQueue.sweepMaxConcurrent)
+        sendStatus(resolution: lastReportedResolution)
+        onStartContinuousSweep?(config, captureTarget())
+    }
+
+    /// Stops any active continuous sweep, restores default upload concurrency, and triggers camera teardown.
+    func stopContinuousSweep(reason: ContinuousSweepLifecycle.StopReason, matchingSweepId: String? = nil) {
+        let stopped = sweepLifecycle.stop(reason: reason, matchingSweepId: matchingSweepId)
+        if matchingSweepId == nil && !sweepLifecycle.isActive {
+            uploads.setMaxConcurrent(UploadQueue.defaultMaxConcurrent)
+        }
+        guard let stopped else { return }
+        activeContinuousSweepId = nil
+        uploads.setMaxConcurrent(UploadQueue.defaultMaxConcurrent)
+        onStopContinuousSweep?(stopped.sweepId, reason)
+        if isConnected {
+            sendJSON([
+                "type": "continuous_sweep_stopped",
+                "sweep_id": stopped.sweepId,
+                "reason": reason.rawValue,
+            ])
+            sendStatus(resolution: lastReportedResolution)
+        }
+    }
+
+    /// Called by the camera controller when a sweep finishes naturally or stops due to interruption/thermals.
+    func notifyContinuousSweepEnded(sweepId: String, reason: ContinuousSweepLifecycle.StopReason) {
+        let work = {
+            let stopped = self.sweepLifecycle.stop(reason: reason, matchingSweepId: sweepId)
+            if !self.sweepLifecycle.isActive {
+                self.activeContinuousSweepId = nil
+                self.uploads.setMaxConcurrent(UploadQueue.defaultMaxConcurrent)
+            }
+            guard let stopped else { return }
+            if self.isConnected {
+                self.sendJSON([
+                    "type": "continuous_sweep_stopped",
+                    "sweep_id": stopped.sweepId,
+                    "reason": reason.rawValue,
+                ])
+                self.sendStatus(resolution: self.lastReportedResolution)
+            }
+        }
+        if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
     }
 
     private static func twoDecimals(_ value: Double) -> Double { (value * 100).rounded() / 100 }
@@ -1560,13 +1666,30 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     // MARK: - Uploads (48MP HEIF + LiDAR Depth + Motion Telemetry)
 
     /// Save a photo on this iPhone, then send it to the Mac as soon as it can be reached.
-    func uploadCapture(payload: CapturedPhotoPayload, shotId: String, skewMs: Double, target: CaptureTarget) {
+    func uploadCapture(
+        payload: CapturedPhotoPayload,
+        shotId: String,
+        skewMs: Double,
+        target: CaptureTarget,
+        sweepId: String? = nil,
+        ringIndex: Int? = nil,
+        armDeg: Double? = nil
+    ) {
         var fields = [
             "camera_role": "single",
             "pair_id": shotId,
             "device_name": "\(UIDevice.current.name) (Native)",
             "capture_skew_ms": String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), skewMs),
         ]
+        if let sweepId, !sweepId.isEmpty {
+            fields["sweep_id"] = sweepId
+        }
+        if let ringIndex {
+            fields["ring_index"] = String(ringIndex)
+        }
+        if let armDeg, armDeg.isFinite {
+            fields["arm_deg"] = String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), armDeg)
+        }
         fields["motion_meta"] = payload.motionMeta
         fields["camera_meta"] = payload.cameraMeta
         var files = [UploadAttachment(
@@ -1826,6 +1949,17 @@ final class OrbitSyncManager: NSObject, ObservableObject {
                 let actualServerMs = Date().timeIntervalSince1970 * 1000.0 + self.clockOffsetMs
                 self.onScheduledShutter?(shotId, actualServerMs - fireAtServerMs, target)
             }
+        } else if type == "start_continuous_sweep" {
+            if let config = ContinuousSweepConfig.parse(wsPayload: msg) {
+                DispatchQueue.main.async {
+                    self.startContinuousSweepFromRemote(config)
+                }
+            }
+        } else if type == "stop_continuous_sweep" {
+            let sweepId = msg["sweep_id"] as? String
+            DispatchQueue.main.async {
+                self.stopContinuousSweep(reason: .remoteStop, matchingSweepId: sweepId)
+            }
         } else if type == "set_torch", let enabled = msg["enabled"] as? Bool {
             DispatchQueue.main.async {
                 self.onRemoteTorchChange?(enabled)
@@ -1851,7 +1985,11 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         guard syncSamples.count >= 4 else { return }
         let best = syncSamples.sorted { $0.rtt < $1.rtt }.prefix(4)
         rttMs = best.map(\.rtt).reduce(0, +) / Double(best.count)
-        clockOffsetMs = best.map(\.offset).reduce(0, +) / Double(best.count)
+        let computedOffset = best.map(\.offset).reduce(0, +) / Double(best.count)
+        clockOffsetMs = computedOffset
+        lock.lock()
+        syncedClockOffsetMs = computedOffset
+        lock.unlock()
         if !announcedClockSync {
             announcedClockSync = true
             statusMessage = studioScanName.map { "Connected to \($0)" } ?? "Connected to Studio"

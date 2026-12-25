@@ -74,24 +74,28 @@ struct CameraCaptureMetadata {
     /// Filled in when the camera takes the photo, because a lens change can come between the press and the photo.
     var zoomFactor: Double = 1
     var lens = CameraLens.wide
+    /// Contract C calibrated camera metadata (populated on both stop-and-go photos and continuous-sweep frames).
+    var calibrationIntrinsics: [[Double]]?
+    var calibrationRefDims: [Double]?
+    var captureTimestampMs: Int64?
+    var exposureSeconds: Double?
 
     func toJSONString() -> String? {
-        let dict: [String: Any] = [
-            "iso": round(Double(iso) * 10) / 10,
-            "shutter_s": round(shutterSeconds * 1_000_000) / 1_000_000,
-            "focus_lens_position": round(Double(lensPosition) * 1000) / 1000,
-            "sensor_mode": sensorMode,
-            "pro_raw": isProRAW,
-            "lidar_available": lidarAvailable,
-            "resolution": resolution,
-            "zoom_factor": round(zoomFactor * 100) / 100,
-            "lens": lens.rawValue,
-        ]
-        guard let data = try? JSONSerialization.data(withJSONObject: dict),
-              let text = String(data: data, encoding: .utf8) else {
-            return nil
-        }
-        return text
+        CameraMetadataContractC.buildJSONString(
+            iso: iso,
+            shutterSeconds: shutterSeconds,
+            lensPosition: lensPosition,
+            sensorMode: sensorMode,
+            isProRAW: isProRAW,
+            lidarAvailable: lidarAvailable,
+            resolution: resolution,
+            zoomFactor: zoomFactor,
+            lens: lens.rawValue,
+            calibrationIntrinsics: calibrationIntrinsics,
+            calibrationRefDims: calibrationRefDims,
+            captureTimestampMs: captureTimestampMs,
+            exposureSeconds: exposureSeconds
+        )
     }
 }
 
@@ -157,6 +161,10 @@ final class PrecisionCameraController: NSObject, ObservableObject {
     private static let depthStorageKey = "org.orbitscan.ios.depthCapture.v1"
     @Published var liveCenterDepthMeters: Float?
     @Published var isCapturingBracket = false
+    /// True while a continuous 4K synchronized sweep burst is actively running.
+    @Published private(set) var isContinuousSweepActive = false
+    /// Count of frames emitted in the active continuous sweep ring.
+    @Published private(set) var continuousSweepShotsCaptured = 0
     /// Photos the camera can work on at once: one exposing, the others being saved.
     static let maxInFlightCaptures = 4
     /// True while the sensor exposes a photo, or while `maxInFlightCaptures` photos are still being saved.
@@ -207,8 +215,11 @@ final class PrecisionCameraController: NSObject, ObservableObject {
 
     /// Receives small JPEG pictures for Studio's live view. Photos never go through this path.
     var onLiveFrame: ((Data) -> Void)?
+    /// Thread-safe provider returning Studio's synced clock offset in ms for server-aligned `capture_t_ms`.
+    var clockOffsetProvider: (() -> Double)?
     private let videoOutput = AVCaptureVideoDataOutput()
     private let liveQueue = DispatchQueue(label: "org.orbitscan.ios.camera.live", qos: .utility)
+    private let sweepSyncQueue = DispatchQueue(label: "org.orbitscan.ios.camera.sweep-sync", qos: .userInitiated)
     private let liveContext = CIContext(options: [.cacheIntermediates: false])
     // Main queue only.
     private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
@@ -229,7 +240,39 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         var captureRotationAngle: CGFloat = 90
         /// The newest zoom asked for. Pinching asks faster than the camera answers, so older ones are skipped.
         var wantedZoom: (lens: CameraLens, lensZoom: Double)?
+        var latestMotion = MotionTelemetry()
+        var currentLens = CameraLens.wide
+        var currentZoomFactor = 1.0
+        var sweepActive = false
+        var sweepUsesSynchronizer = false
+        var sweepConfig: ContinuousSweepConfig?
+        var sweepTarget: CaptureTarget?
+        var sweepShotsCaptured = 0
+        var sweepLastFrameTime: CFTimeInterval = 0
+        var sweepInFlightEncodes = 0
+        var sweepPendingUploadCount: (() -> Int)?
+        var sweepOnFrame: ((_ shotId: String, _ payload: CapturedPhotoPayload, _ target: CaptureTarget, _ config: ContinuousSweepConfig) -> Void)?
+        var sweepOnEnded: ((_ sweepId: String, _ reason: ContinuousSweepLifecycle.StopReason) -> Void)?
     }
+
+    private struct SavedPreSweepCameraState {
+        let focusMode: AVCaptureDevice.FocusMode
+        let lensPosition: Float
+        let exposureMode: AVCaptureDevice.ExposureMode
+        let exposureDuration: CMTime
+        let iso: Float
+        let whiteBalanceMode: AVCaptureDevice.WhiteBalanceMode
+        let whiteBalanceGains: AVCaptureDevice.WhiteBalanceGains
+        let wasExposureLocked: Bool
+        let wasFocusLocked: Bool
+        let wasWhiteBalanceLocked: Bool
+    }
+
+    private static let maxSweepInFlightEncodes = 3
+    private static let sweepUploadHeadroomReserve = 12
+    private var sweepSynchronizer: AVCaptureDataOutputSynchronizer? // sessionQueue only
+    private var savedPreSweepState: SavedPreSweepCameraState?       // sessionQueue only
+    private var sessionObservers: [NSObjectProtocol] = []
     private let shared = OSAllocatedUnfairLock(uncheckedState: Shared())
     private var activeDevice: AVCaptureDevice? {
         get { shared.withLockUnchecked { $0.device } }
@@ -293,12 +336,47 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         pipeline.onChange = { [weak self] in
             DispatchQueue.main.async { self?.publishPipelineState() }
         }
+        installSafetyObservers()
         startMotionUpdates()
     }
 
     deinit {
         telemetryTimer?.invalidate()
         motionManager.stopDeviceMotionUpdates()
+        for token in sessionObservers {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
+    private func installSafetyObservers() {
+        let center = NotificationCenter.default
+        let interruptObs = center.addObserver(
+            forName: AVCaptureSession.wasInterruptedNotification,
+            object: session,
+            queue: nil
+        ) { [weak self] _ in
+            self?.stopContinuousSweep(reason: .cameraInterrupted)
+        }
+        let thermalObs = center.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            let state = ProcessInfo.processInfo.thermalState
+            if state == .serious || state == .critical {
+                self?.stopContinuousSweep(reason: .thermalThrottled)
+            }
+        }
+        sessionObservers = [interruptObs, thermalObs]
+    }
+
+    private func currentServerAlignedTimestampMs() -> Int64 {
+        let offsetMs = clockOffsetProvider?() ?? 0
+        let nowSec = Date().timeIntervalSince1970
+        return CalibrationIntrinsicsConverter.serverAlignedCaptureTimestampMs(
+            localEpochSeconds: nowSec,
+            clockOffsetMs: offsetMs
+        ) ?? Int64((nowSec * 1000.0).rounded())
     }
 
     private func startMotionUpdates() {
@@ -316,7 +394,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
             let az = hypot(camX, camY) >= 0.08
                 ? (atan2(camY, camX) * radToDeg + 360.0).truncatingRemainder(dividingBy: 360.0)
                 : self.motion.cameraAzimuthDeg
-            self.motion = MotionTelemetry(
+            let updatedMotion = MotionTelemetry(
                 gravityX: g.x,
                 gravityY: g.y,
                 gravityZ: g.z,
@@ -329,6 +407,8 @@ final class PrecisionCameraController: NSObject, ObservableObject {
                     cameraAngle: Double(self.captureRotationAngle), isFront: self.activeLens == .front
                 )
             )
+            self.motion = updatedMotion
+            self.shared.withLockUnchecked { $0.latestMotion = updatedMotion }
         }
     }
 
@@ -372,10 +452,11 @@ final class PrecisionCameraController: NSObject, ObservableObject {
                     self.show(text)
                 }
             }
-            if onlyWhenIdle, self.pipeline.inFlightCount > 0 {
+            if onlyWhenIdle, self.pipeline.inFlightCount > 0 || self.shared.withLockUnchecked({ $0.sweepActive }) {
                 giveUp(Self.stillSaving)
                 return
             }
+            self.teardownContinuousSweepOnSessionQueue(reason: .cameraInterrupted)
             guard let cam = Self.device(for: lens), let input = try? AVCaptureDeviceInput(device: cam) else {
                 if onlyWhenIdle {
                     giveUp("This lens is not available right now.")
@@ -553,7 +634,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
 
     /// A zoom button. Main queue, like everything about zoom that is not marked otherwise.
     func select(_ stop: ZoomStop) {
-        guard !isCapturingBracket, !isSwitchingLens else { return }
+        guard !isCapturingBracket, !isContinuousSweepActive, !isSwitchingLens else { return }
         let zoom = stop.zoom / Self.fullViewZoom(of: stop.lens)
         if stop.lens == activeLens {
             setLensZoom(zoom)
@@ -565,7 +646,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
 
     /// Pinching. Call `rememberZoomByHand()` when the fingers lift.
     func setLensZoom(_ zoom: Double) {
-        guard !isCapturingBracket else { return }
+        guard !isCapturingBracket, !isContinuousSweepActive else { return }
         let lens = activeLens
         let wanted = CameraZoom.clamped(zoom, limit: lensZoomLimit)
         if lens == .wide { mainLensZoom = wanted }
@@ -585,7 +666,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
 
     /// A zoom asked for in Studio, as the user reads it. Takes the lens that has a button for it.
     func setRemoteZoom(_ requestedZoom: Double) {
-        guard requestedZoom.isFinite, !isCapturingBracket, !isSwitchingLens else { return }
+        guard requestedZoom.isFinite, !isCapturingBracket, !isContinuousSweepActive, !isSwitchingLens else { return }
         if let stop = zoomStops.first(where: { CameraZoom.isSame($0.zoom, requestedZoom) }) {
             select(stop)
         } else {
@@ -634,7 +715,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
 
     /// Set everything the preset decides, except the focus stack, which the caller owns.
     func apply(_ preset: CameraPreset, isXL: Bool) {
-        guard !isCapturingBracket, !isSwitchingLens else { return }
+        guard !isCapturingBracket, !isContinuousSweepActive, !isSwitchingLens else { return }
         useAppleProRAW = false
         depthCaptureEnabled = preset.usesDepth(hasDepthSensor: Self.rearHasLiDAR)
         resetToAuto()
@@ -820,7 +901,10 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         sessionQueue.async { [weak self] in
             guard let self else { return }
             self.liveWanted = enabled
-            self.videoOutput.connection(with: .video)?.isEnabled = enabled
+            let sweepActive = self.shared.withLockUnchecked { $0.sweepActive }
+            if !sweepActive {
+                self.videoOutput.connection(with: .video)?.isEnabled = enabled
+            }
         }
     }
 
@@ -839,6 +923,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
     /// Temporarily pause the main preview session (e.g. while the QR scanner sheet uses the camera).
     /// `completion` runs on the main queue once the lens is free, also when the camera was not running.
     func pauseSession(completion: (() -> Void)? = nil) {
+        stopContinuousSweep(reason: .cameraInterrupted)
         sessionQueue.async { [weak self] in
             if let self, self.session.isRunning {
                 self.session.stopRunning()
@@ -1106,7 +1191,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
 
     /// Focus, exposure and white balance back to automatic, looking at the middle of the picture.
     func resetToAuto() {
-        guard let dev = activeDevice, !isCapturingBracket, (try? dev.lockForConfiguration()) != nil else { return }
+        guard let dev = activeDevice, !isCapturingBracket, !isContinuousSweepActive, (try? dev.lockForConfiguration()) != nil else { return }
         let center = CGPoint(x: 0.5, y: 0.5)
         if dev.isFocusPointOfInterestSupported { dev.focusPointOfInterest = center }
         if dev.isExposurePointOfInterestSupported { dev.exposurePointOfInterest = center }
@@ -1124,7 +1209,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
     /// Tap to focus and expose. What the user locked stays locked, so a stray touch cannot spoil a turntable scan.
     /// `point` is in the preview layer. Returns whether the camera reacts, so the caller can show where.
     func focusAndExpose(atLayerPoint point: CGPoint) -> Bool {
-        guard let dev = activeDevice, let previewLayer, !isCapturingBracket, !isSwitchingLens else { return false }
+        guard let dev = activeDevice, let previewLayer, !isCapturingBracket, !isContinuousSweepActive, !isSwitchingLens else { return false }
         if focusLocked && exposureLocked {
             show("Focus and exposure are locked. Unlock them to focus by tapping.")
             return false
@@ -1243,6 +1328,9 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         completion: @escaping (_ shotId: String?, _ payload: CapturedPhotoPayload?) -> Void
     ) -> String? {
         // capturePhoto(with:delegate:) throws when the camera is paused or interrupted.
+        guard !shared.withLockUnchecked({ $0.sweepActive }) else {
+            return "Continuous sweep running."
+        }
         guard session.isRunning,
               let connection = photoOutput.connection(with: .video),
               connection.isEnabled, connection.isActive else {
@@ -1259,6 +1347,13 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         var snapshot = snapshot
         snapshot.camera.lens = lensInUse
         snapshot.camera.zoomFactor = lensZoom * Self.fullViewZoom(of: lensInUse)
+        snapshot.camera.captureTimestampMs = currentServerAlignedTimestampMs()
+        if let dev = activeDevice {
+            let dur = CMTimeGetSeconds(dev.exposureDuration)
+            if let valid = CalibrationIntrinsicsConverter.validExposureSeconds(dur) {
+                snapshot.camera.exposureSeconds = valid
+            }
+        }
         snapshot.captureRotationAngle = Double(angle)
 
         let settings = makePhotoSettings()
@@ -1343,8 +1438,8 @@ final class PrecisionCameraController: NSObject, ObservableObject {
             }
             return
         }
-        guard !isSwitchingLens else {
-            lastStatus = "Still changing the lens…"
+        guard !isSwitchingLens, !isContinuousSweepActive else {
+            lastStatus = isContinuousSweepActive ? "Continuous sweep running…" : "Still changing the lens…"
             completion(nil, [])
             return
         }
@@ -1449,6 +1544,489 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         step(0)
     }
 
+    // MARK: - Continuous 4K Zero-Blur Sweep (Contract C)
+
+    /// Starts a paced continuous 4K + optional synchronized LiDAR depth burst capture.
+    /// Locks focus, white balance, and crisp shutter (`<= 1/2000 s` clamped to device format ranges),
+    /// saving pre-sweep camera settings for guaranteed restoration on stop, disconnect, interruption, or thermal backoff.
+    func startContinuousSweep(
+        config: ContinuousSweepConfig,
+        target: CaptureTarget,
+        pendingUploadCount: @escaping () -> Int,
+        onFrame: @escaping (_ shotId: String, _ payload: CapturedPhotoPayload, _ target: CaptureTarget, _ config: ContinuousSweepConfig) -> Void,
+        onEnded: @escaping (_ sweepId: String, _ reason: ContinuousSweepLifecycle.StopReason) -> Void
+    ) {
+        let thermal = ProcessInfo.processInfo.thermalState
+        guard thermal != .serious && thermal != .critical else {
+            onEnded(config.sweepId, .thermalThrottled)
+            return
+        }
+
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.teardownContinuousSweepOnSessionQueue(reason: .replaced)
+
+            guard self.session.isRunning, let dev = self.activeDevice else {
+                DispatchQueue.main.async {
+                    self.lastStatus = "Camera not ready for continuous sweep"
+                    onEnded(config.sweepId, .cameraInterrupted)
+                }
+                return
+            }
+
+            let preLockFlags: (Bool, Bool, Bool) = DispatchQueue.main.sync {
+                (self.exposureLocked, self.focusLocked, self.whiteBalanceLocked)
+            }
+            let savedState = SavedPreSweepCameraState(
+                focusMode: dev.focusMode,
+                lensPosition: dev.lensPosition,
+                exposureMode: dev.exposureMode,
+                exposureDuration: dev.exposureDuration,
+                iso: dev.iso,
+                whiteBalanceMode: dev.whiteBalanceMode,
+                whiteBalanceGains: self.clampedWhiteBalanceGains(dev.deviceWhiteBalanceGains, for: dev),
+                wasExposureLocked: preLockFlags.0,
+                wasFocusLocked: preLockFlags.1,
+                wasWhiteBalanceLocked: preLockFlags.2
+            )
+            self.savedPreSweepState = savedState
+
+            // Lock AF, WB, and crisp <= 1/2000 s shutter safely clamped to the device's active format.
+            var lockedExposureSeconds = CMTimeGetSeconds(dev.exposureDuration)
+            var lockedISO = dev.iso
+            do {
+                try dev.lockForConfiguration()
+                if dev.isLockingFocusWithCustomLensPositionSupported {
+                    dev.setFocusModeLocked(lensPosition: max(0.0, min(1.0, dev.lensPosition)), completionHandler: nil)
+                } else if dev.isFocusModeSupported(.locked) {
+                    dev.focusMode = .locked
+                }
+                if dev.isWhiteBalanceModeSupported(.locked) {
+                    let safeGains = self.clampedWhiteBalanceGains(dev.deviceWhiteBalanceGains, for: dev)
+                    dev.setWhiteBalanceModeLocked(with: safeGains, completionHandler: nil)
+                }
+                let fmt = dev.activeFormat
+                if dev.isExposureModeSupported(.custom),
+                   let crisp = CalibrationIntrinsicsConverter.crispShutterSettings(
+                       targetShutterSeconds: 1.0 / 2000.0,
+                       minDuration: CMTimeGetSeconds(fmt.minExposureDuration),
+                       maxDuration: CMTimeGetSeconds(fmt.maxExposureDuration),
+                       currentDuration: CMTimeGetSeconds(dev.exposureDuration),
+                       currentISO: dev.iso,
+                       minISO: fmt.minISO,
+                       maxISO: fmt.maxISO
+                   ) {
+                    let durTime = CMTimeMakeWithSeconds(crisp.duration, preferredTimescale: 1_000_000)
+                    dev.setExposureModeCustom(duration: durTime, iso: crisp.iso, completionHandler: nil)
+                    lockedExposureSeconds = crisp.duration
+                    lockedISO = crisp.iso
+                } else if dev.isExposureModeSupported(.locked) {
+                    dev.exposureMode = .locked
+                }
+                dev.unlockForConfiguration()
+            } catch {
+                Self.logger.error("Continuous sweep camera lock failed: \(error.localizedDescription, privacy: .public)")
+                self.restorePreSweepCameraStateOnSessionQueue()
+                DispatchQueue.main.async {
+                    self.lastStatus = "Sweep lock error: \(error.localizedDescription)"
+                    onEnded(config.sweepId, .cameraInterrupted)
+                }
+                return
+            }
+
+            let useDepthSync = self.depthCaptureEnabled
+                && self.depthWorksNow
+                && self.session.outputs.contains(self.depthDataOutput)
+
+            self.session.beginConfiguration()
+            self.videoOutput.alwaysDiscardsLateVideoFrames = true
+            self.videoOutput.automaticallyConfiguresOutputBufferDimensions = true
+            self.videoOutput.deliversPreviewSizedOutputBuffers = false
+            if let videoConn = self.videoOutput.connection(with: .video) {
+                videoConn.isEnabled = true
+                if videoConn.isCameraIntrinsicMatrixDeliverySupported {
+                    videoConn.isCameraIntrinsicMatrixDeliveryEnabled = true
+                }
+            }
+            if useDepthSync {
+                self.depthDataOutput.connection(with: .depthData)?.isEnabled = true
+                self.videoOutput.setSampleBufferDelegate(nil, queue: nil)
+                self.depthDataOutput.setDelegate(nil, callbackQueue: nil)
+                let sync = AVCaptureDataOutputSynchronizer(dataOutputs: [self.videoOutput, self.depthDataOutput])
+                sync.setDelegate(self, queue: self.sweepSyncQueue)
+                self.sweepSynchronizer = sync
+            } else {
+                self.sweepSynchronizer = nil
+                self.videoOutput.setSampleBufferDelegate(self, queue: self.liveQueue)
+            }
+            self.session.commitConfiguration()
+
+            self.shared.withLockUnchecked { s in
+                s.sweepActive = true
+                s.sweepUsesSynchronizer = useDepthSync
+                s.sweepConfig = config
+                s.sweepTarget = target
+                s.sweepShotsCaptured = 0
+                s.sweepLastFrameTime = 0
+                s.sweepInFlightEncodes = 0
+                s.currentLens = self.lensInUse
+                s.currentZoomFactor = self.lensZoom * Self.fullViewZoom(of: self.lensInUse)
+                s.sweepPendingUploadCount = pendingUploadCount
+                s.sweepOnFrame = onFrame
+                s.sweepOnEnded = onEnded
+            }
+
+            DispatchQueue.main.async {
+                self.isContinuousSweepActive = true
+                self.continuousSweepShotsCaptured = 0
+                self.exposureLocked = true
+                self.focusLocked = true
+                self.whiteBalanceLocked = true
+                if lockedExposureSeconds.isFinite && lockedExposureSeconds > 0 {
+                    self.currentShutterSeconds = lockedExposureSeconds
+                }
+                if lockedISO.isFinite && lockedISO > 0 {
+                    self.currentISO = lockedISO
+                }
+                self.lastStatus = "Continuous Sweep · Ring \(config.ringIndex + 1)/\(config.totalRings)"
+            }
+        }
+    }
+
+    /// Idempotently stops any active continuous sweep and restores camera exposure, focus, WB, and outputs.
+    func stopContinuousSweep(reason: ContinuousSweepLifecycle.StopReason) {
+        // Immediately gate further frame admission before sessionQueue runs.
+        shared.withLockUnchecked { $0.sweepActive = false }
+        sessionQueue.async { [weak self] in
+            self?.teardownContinuousSweepOnSessionQueue(reason: reason)
+        }
+    }
+
+    /// sessionQueue only.
+    private func teardownContinuousSweepOnSessionQueue(reason: ContinuousSweepLifecycle.StopReason) {
+        let endedInfo: (String, ((String, ContinuousSweepLifecycle.StopReason) -> Void)?)? = shared.withLockUnchecked { s in
+            guard let config = s.sweepConfig else {
+                s.sweepActive = false
+                s.sweepUsesSynchronizer = false
+                return nil
+            }
+            let cb = s.sweepOnEnded
+            s.sweepActive = false
+            s.sweepUsesSynchronizer = false
+            s.sweepConfig = nil
+            s.sweepTarget = nil
+            s.sweepShotsCaptured = 0
+            s.sweepLastFrameTime = 0
+            s.sweepPendingUploadCount = nil
+            s.sweepOnFrame = nil
+            s.sweepOnEnded = nil
+            return (config.sweepId, cb)
+        }
+
+        guard endedInfo != nil || sweepSynchronizer != nil || savedPreSweepState != nil else { return }
+
+        sweepSynchronizer?.setDelegate(nil, queue: nil)
+        sweepSynchronizer = nil
+
+        session.beginConfiguration()
+        videoOutput.automaticallyConfiguresOutputBufferDimensions = false
+        videoOutput.deliversPreviewSizedOutputBuffers = true
+        videoOutput.setSampleBufferDelegate(self, queue: liveQueue)
+        if let videoConn = videoOutput.connection(with: .video) {
+            if videoConn.isCameraIntrinsicMatrixDeliverySupported {
+                videoConn.isCameraIntrinsicMatrixDeliveryEnabled = false
+            }
+            videoConn.isEnabled = liveWanted
+        }
+        if session.outputs.contains(depthDataOutput) {
+            depthDataOutput.setDelegate(self, callbackQueue: depthQueue)
+            depthDataOutput.connection(with: .depthData)?.isEnabled = depthIsOn
+        }
+        session.commitConfiguration()
+
+        restorePreSweepCameraStateOnSessionQueue()
+
+        DispatchQueue.main.async {
+            self.isContinuousSweepActive = false
+            self.continuousSweepShotsCaptured = 0
+            if let endedInfo {
+                self.lastStatus = reason == .completed
+                    ? "Sweep ring complete"
+                    : "Sweep stopped (\(reason.rawValue))"
+                endedInfo.1?(endedInfo.0, reason)
+            }
+        }
+    }
+
+    /// sessionQueue only. Restores prior focus, exposure, and white balance modes & values.
+    private func restorePreSweepCameraStateOnSessionQueue() {
+        guard let saved = savedPreSweepState else { return }
+        savedPreSweepState = nil
+        guard let dev = activeDevice else {
+            DispatchQueue.main.async {
+                self.exposureLocked = saved.wasExposureLocked
+                self.focusLocked = saved.wasFocusLocked
+                self.whiteBalanceLocked = saved.wasWhiteBalanceLocked
+            }
+            return
+        }
+        do {
+            try dev.lockForConfiguration()
+            defer { dev.unlockForConfiguration() }
+            if saved.wasFocusLocked {
+                if dev.isLockingFocusWithCustomLensPositionSupported {
+                    dev.setFocusModeLocked(lensPosition: max(0.0, min(1.0, saved.lensPosition)), completionHandler: nil)
+                } else if dev.isFocusModeSupported(.locked) {
+                    dev.focusMode = .locked
+                }
+            } else if dev.isFocusModeSupported(.continuousAutoFocus) {
+                dev.focusMode = .continuousAutoFocus
+            }
+
+            if saved.wasExposureLocked {
+                if saved.exposureMode == .custom, dev.isExposureModeSupported(.custom) {
+                    let fmt = dev.activeFormat
+                    let clampedISO = max(fmt.minISO, min(fmt.maxISO, saved.iso))
+                    let durSec = max(
+                        CMTimeGetSeconds(fmt.minExposureDuration),
+                        min(CMTimeGetSeconds(fmt.maxExposureDuration), CMTimeGetSeconds(saved.exposureDuration))
+                    )
+                    if durSec.isFinite && durSec > 0 {
+                        let durTime = CMTimeMakeWithSeconds(durSec, preferredTimescale: 1_000_000)
+                        dev.setExposureModeCustom(duration: durTime, iso: clampedISO, completionHandler: nil)
+                    } else if dev.isExposureModeSupported(.locked) {
+                        dev.exposureMode = .locked
+                    }
+                } else if dev.isExposureModeSupported(.locked) {
+                    dev.exposureMode = .locked
+                }
+            } else if dev.isExposureModeSupported(.continuousAutoExposure) {
+                dev.exposureMode = .continuousAutoExposure
+            }
+
+            if saved.wasWhiteBalanceLocked {
+                if dev.isWhiteBalanceModeSupported(.locked) {
+                    let safeGains = clampedWhiteBalanceGains(saved.whiteBalanceGains, for: dev)
+                    dev.setWhiteBalanceModeLocked(with: safeGains, completionHandler: nil)
+                }
+            } else if dev.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                dev.whiteBalanceMode = .continuousAutoWhiteBalance
+            }
+        } catch {
+            Self.logger.error("Restore pre-sweep camera state failed: \(error.localizedDescription, privacy: .public)")
+        }
+
+        DispatchQueue.main.async {
+            self.exposureLocked = saved.wasExposureLocked
+            self.focusLocked = saved.wasFocusLocked
+            self.whiteBalanceLocked = saved.wasWhiteBalanceLocked
+            self.syncLiveCameraReadouts()
+        }
+    }
+
+    private func extractCalibrationMetadata(
+        from calibrationData: AVCameraCalibrationData?
+    ) -> (intrinsics: [[Double]]?, refDims: [Double]?) {
+        guard let cal = calibrationData else { return (nil, nil) }
+        let intrinsics = CalibrationIntrinsicsConverter.rowMajorIntrinsics(from: cal.intrinsicMatrix)
+        let dims = cal.intrinsicMatrixReferenceDimensions
+        let refDims = CalibrationIntrinsicsConverter.validReferenceDimensions(
+            width: Double(dims.width),
+            height: Double(dims.height)
+        )
+        return (intrinsics, refDims)
+    }
+
+    private func extractSampleBufferIntrinsics(
+        _ sampleBuffer: CMSampleBuffer,
+        pixelWidth: Int,
+        pixelHeight: Int
+    ) -> (intrinsics: [[Double]]?, refDims: [Double]?) {
+        guard let rawAttachment = CMGetAttachment(
+            sampleBuffer,
+            key: kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix,
+            attachmentModeOut: nil
+        ) as? Data,
+              rawAttachment.count == MemoryLayout<matrix_float3x3>.size else {
+            return (nil, nil)
+        }
+        var matrix = matrix_float3x3()
+        _ = withUnsafeMutableBytes(of: &matrix) { dst in
+            rawAttachment.copyBytes(to: dst)
+        }
+        guard let intrinsics = CalibrationIntrinsicsConverter.rowMajorIntrinsics(from: matrix) else {
+            return (nil, nil)
+        }
+        let refDims = CalibrationIntrinsicsConverter.validReferenceDimensions(
+            width: Double(pixelWidth),
+            height: Double(pixelHeight)
+        )
+        return (intrinsics, refDims)
+    }
+
+    private func handleSweepSampleBuffer(_ sampleBuffer: CMSampleBuffer, depthData: AVDepthData?) {
+        let thermal = ProcessInfo.processInfo.thermalState
+        if thermal == .serious || thermal == .critical {
+            stopContinuousSweep(reason: .thermalThrottled)
+            return
+        }
+
+        let now = CACurrentMediaTime()
+        let admission: (
+            config: ContinuousSweepConfig,
+            target: CaptureTarget,
+            shotId: String,
+            shotCountAfter: Int,
+            reachedTarget: Bool,
+            motion: MotionTelemetry,
+            rotationAngle: Double,
+            onFrame: (_ shotId: String, _ payload: CapturedPhotoPayload, _ target: CaptureTarget, _ config: ContinuousSweepConfig) -> Void
+        )? = shared.withLockUnchecked { s in
+            guard s.sweepActive,
+                  let config = s.sweepConfig,
+                  let target = s.sweepTarget,
+                  let onFrame = s.sweepOnFrame,
+                  s.sweepShotsCaptured < config.targetShots else {
+                return nil
+            }
+            if s.sweepLastFrameTime > 0 && (now - s.sweepLastFrameTime) < config.frameIntervalSeconds {
+                return nil
+            }
+            guard s.sweepInFlightEncodes < Self.maxSweepInFlightEncodes else {
+                return nil
+            }
+            if let pendingCount = s.sweepPendingUploadCount?(),
+               pendingCount >= UploadQueue.defaultMaxQueuedCount - Self.sweepUploadHeadroomReserve {
+                return nil
+            }
+            let shotIdx = s.sweepShotsCaptured
+            s.sweepShotsCaptured += 1
+            s.sweepLastFrameTime = now
+            s.sweepInFlightEncodes += 1
+            let reached = s.sweepShotsCaptured >= config.targetShots
+            return (
+                config,
+                target,
+                config.shotId(index: shotIdx),
+                s.sweepShotsCaptured,
+                reached,
+                s.latestMotion,
+                Double(s.captureRotationAngle),
+                onFrame
+            )
+        }
+
+        guard let job = admission else { return }
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+            shared.withLockUnchecked { $0.sweepInFlightEncodes = max(0, $0.sweepInFlightEncodes - 1) }
+            return
+        }
+
+        let captureMs = currentServerAlignedTimestampMs()
+        let dev = activeDevice
+        let isoVal = dev?.iso ?? 100
+        let exposureDur = dev.map { CMTimeGetSeconds($0.exposureDuration) } ?? (1.0 / 2000.0)
+        let validExposure = CalibrationIntrinsicsConverter.validExposureSeconds(exposureDur)
+        let lensPos = dev?.lensPosition ?? 0.5
+        let pixW = CVPixelBufferGetWidth(pixelBuffer)
+        let pixH = CVPixelBufferGetHeight(pixelBuffer)
+
+        var calMeta = extractCalibrationMetadata(from: depthData?.cameraCalibrationData)
+        if calMeta.intrinsics == nil {
+            calMeta = extractSampleBufferIntrinsics(sampleBuffer, pixelWidth: pixW, pixelHeight: pixH)
+        }
+
+        let cameraState = shared.withLockUnchecked { ($0.currentLens, $0.currentZoomFactor) }
+        let cameraMeta = CameraCaptureMetadata(
+            iso: isoVal,
+            shutterSeconds: validExposure ?? (1.0 / 2000.0),
+            lensPosition: lensPos,
+            sensorMode: CaptureSensorMode.rear48MP.rawValue,
+            isProRAW: false,
+            lidarAvailable: depthData != nil,
+            resolution: "\(pixW)×\(pixH)",
+            zoomFactor: cameraState.1,
+            lens: cameraState.0,
+            calibrationIntrinsics: calMeta.intrinsics,
+            calibrationRefDims: calMeta.refDims,
+            captureTimestampMs: captureMs,
+            exposureSeconds: validExposure
+        )
+
+        // Encode outside the camera callback queue inside an autoreleasepool to bound peak RAM.
+        processingQueue.async { [weak self] in
+            defer {
+                self?.shared.withLockUnchecked { s in
+                    s.sweepInFlightEncodes = max(0, s.sweepInFlightEncodes - 1)
+                }
+            }
+            guard let self else { return }
+            autoreleasepool {
+                let orientation: CGImagePropertyOrientation
+                switch Int(job.rotationAngle.rounded()) {
+                case 90: orientation = .right
+                case 180: orientation = .down
+                case 270: orientation = .left
+                default: orientation = .up
+                }
+                let ciImage = CIImage(cvPixelBuffer: pixelBuffer).oriented(orientation)
+                guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else { return }
+                let qualityKey = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
+
+                let encodedData: Data
+                let fileExt: String
+                let mimeType: String
+                if let heif = self.liveContext.heifRepresentation(
+                    of: ciImage,
+                    format: .RGBA8,
+                    colorSpace: colorSpace,
+                    options: [qualityKey: 0.88]
+                ) {
+                    encodedData = heif
+                    fileExt = "heic"
+                    mimeType = "image/heic"
+                } else if let jpeg = self.liveContext.jpegRepresentation(
+                    of: ciImage,
+                    colorSpace: colorSpace,
+                    options: [qualityKey: 0.90]
+                ) {
+                    encodedData = jpeg
+                    fileExt = "jpg"
+                    mimeType = "image/jpeg"
+                } else {
+                    return
+                }
+
+                let depthTuple = depthData.flatMap {
+                    self.extractFloat32Depth(
+                        $0,
+                        motionSnapshot: job.motion,
+                        captureRotationAngle: job.rotationAngle
+                    )
+                }
+                let payload = CapturedPhotoPayload(
+                    imageData: encodedData,
+                    fileExtension: fileExt,
+                    mimeType: mimeType,
+                    depthBin: depthTuple?.0,
+                    depthMeta: depthTuple?.1,
+                    motionMeta: job.motion.toJSONString(),
+                    cameraMeta: cameraMeta.toJSONString()
+                )
+                DispatchQueue.main.async {
+                    if self.isContinuousSweepActive {
+                        self.continuousSweepShotsCaptured = job.shotCountAfter
+                    }
+                    job.onFrame(job.shotId, payload, job.target, job.config)
+                }
+            }
+        }
+
+        if job.reachedTarget {
+            stopContinuousSweep(reason: .completed)
+        }
+    }
+
     private func clampedWhiteBalanceGains(
         _ gains: AVCaptureDevice.WhiteBalanceGains,
         for device: AVCaptureDevice
@@ -1503,6 +2081,10 @@ extension PrecisionCameraController: AVCapturePhotoCaptureDelegate {
         _ output: AVCapturePhotoOutput,
         didCapturePhotoFor resolvedSettings: AVCaptureResolvedPhotoSettings
     ) {
+        let exposureMs = currentServerAlignedTimestampMs()
+        pipeline.update(photoID: resolvedSettings.uniqueID) { parts in
+            parts.captureTimestampMs = exposureMs
+        }
         pipeline.markExposureComplete(photoID: resolvedSettings.uniqueID)
     }
 
@@ -1533,11 +2115,37 @@ extension PrecisionCameraController: AVCapturePhotoCaptureDelegate {
                 captureRotationAngle: snapshot.captureRotationAngle
             )
         }
+        let calMeta = extractCalibrationMetadata(from: photo.cameraCalibrationData ?? photo.depthData?.cameraCalibrationData)
+        let exifExposure: Double? = {
+            if let exif = photo.metadata[kCGImagePropertyExifDictionary as String] as? [String: Any],
+               let num = exif[kCGImagePropertyExifExposureTime as String] as? NSNumber {
+                return CalibrationIntrinsicsConverter.validExposureSeconds(num.doubleValue)
+            }
+            return nil
+        }()
+        let fallbackExposure = activeDevice.flatMap {
+            CalibrationIntrinsicsConverter.validExposureSeconds(CMTimeGetSeconds($0.exposureDuration))
+        } ?? CalibrationIntrinsicsConverter.validExposureSeconds(snapshot.camera.shutterSeconds)
+        let resolvedExposure = exifExposure ?? fallbackExposure
+        let fallbackTimestampMs = snapshot.camera.captureTimestampMs ?? currentServerAlignedTimestampMs()
+
         let data = photo.fileDataRepresentation()
         pipeline.update(photoID: photoID) { parts in
             if let depth {
                 parts.depthBin = depth.0
                 parts.depthMeta = depth.1
+            }
+            if let intrinsics = calMeta.intrinsics {
+                parts.calibrationIntrinsics = intrinsics
+            }
+            if let refDims = calMeta.refDims {
+                parts.calibrationRefDims = refDims
+            }
+            if parts.captureTimestampMs == nil {
+                parts.captureTimestampMs = fallbackTimestampMs
+            }
+            if let resolvedExposure {
+                parts.actualExposureSeconds = resolvedExposure
             }
             guard let data else { return }
             if photo.isRawPhoto {
@@ -1567,6 +2175,19 @@ extension PrecisionCameraController: AVCapturePhotoCaptureDelegate {
         // fall back to RAW data only if no processed representation was delivered.
         guard let imageData = parts.processedImage ?? parts.rawImage else { return nil }
         let isProcessed = parts.processedImage != nil
+        var camera = finished.snapshot.camera
+        if let intrinsics = parts.calibrationIntrinsics {
+            camera.calibrationIntrinsics = intrinsics
+        }
+        if let refDims = parts.calibrationRefDims {
+            camera.calibrationRefDims = refDims
+        }
+        if let captureMs = parts.captureTimestampMs {
+            camera.captureTimestampMs = captureMs
+        }
+        if let actualExposure = parts.actualExposureSeconds {
+            camera.exposureSeconds = actualExposure
+        }
         return CapturedPhotoPayload(
             imageData: imageData,
             fileExtension: isProcessed ? "heic" : "dng",
@@ -1574,7 +2195,7 @@ extension PrecisionCameraController: AVCapturePhotoCaptureDelegate {
             depthBin: parts.depthBin,
             depthMeta: parts.depthMeta,
             motionMeta: finished.snapshot.motion.toJSONString(),
-            cameraMeta: finished.snapshot.camera.toJSONString()
+            cameraMeta: camera.toJSONString()
         )
     }
 }
@@ -1610,12 +2231,32 @@ extension PrecisionCameraController: AVCaptureDepthDataOutputDelegate {
     }
 }
 
+extension PrecisionCameraController: AVCaptureDataOutputSynchronizerDelegate {
+    func dataOutputSynchronizer(
+        _ synchronizer: AVCaptureDataOutputSynchronizer,
+        didOutput synchronizedDataCollection: AVCaptureSynchronizedDataCollection
+    ) {
+        guard let syncedVideo = synchronizedDataCollection.synchronizedData(for: videoOutput) as? AVCaptureSynchronizedSampleBufferData,
+              !syncedVideo.sampleBufferWasDropped else {
+            return
+        }
+        let syncedDepth = synchronizedDataCollection.synchronizedData(for: depthDataOutput) as? AVCaptureSynchronizedDepthData
+        let depthData = (syncedDepth?.depthDataWasDropped == false) ? syncedDepth?.depthData : nil
+        handleSweepSampleBuffer(syncedVideo.sampleBuffer, depthData: depthData)
+    }
+}
+
 extension PrecisionCameraController: AVCaptureVideoDataOutputSampleBufferDelegate {
     func captureOutput(
         _ output: AVCaptureOutput,
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
+        let sweepFallback = shared.withLockUnchecked { $0.sweepActive && !$0.sweepUsesSynchronizer }
+        if sweepFallback {
+            handleSweepSampleBuffer(sampleBuffer, depthData: nil)
+            return
+        }
         let now = CACurrentMediaTime()
         guard now - lastLiveFrameTime >= liveInterval,
               let onLiveFrame,

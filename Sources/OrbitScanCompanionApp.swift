@@ -43,6 +43,9 @@ final class AppModel: ObservableObject {
     private init() {
         store = StudioStore(sync: sync)
         link = StudioLink(sync: sync)
+        camera.clockOffsetProvider = { [weak sync] in
+            sync?.currentClockOffsetMs ?? 0
+        }
         ignoreRemoteShutter()
         link.beforeOpenScanner = { [weak self] done in
             guard let self, self.cameraIsOpen else { return done() }
@@ -91,13 +94,15 @@ final class AppModel: ObservableObject {
     func closeCamera() {
         guard cameraIsOpen else { return }
         cameraIsOpen = false
+        camera.stopContinuousSweep(reason: .cameraClosed)
+        sync.stopContinuousSweep(reason: .cameraClosed)
         sync.cameraIsOpen = false
         if sync.liveViewEnabled { sync.setLiveView(enabled: false) }
         if camera.torchEnabled { camera.setTorch(enabled: false) }
         ignoreRemoteShutter()
         Task {
             // Photos that were just taken still need the camera.
-            while camera.inFlightCaptureCount > 0 || camera.isCapturingBracket || camera.isShutterBusy {
+            while camera.inFlightCaptureCount > 0 || camera.isCapturingBracket || camera.isContinuousSweepActive || camera.isShutterBusy {
                 try? await Task.sleep(for: .milliseconds(200))
             }
             if !cameraIsOpen { camera.pauseSession() }
@@ -108,6 +113,8 @@ final class AppModel: ObservableObject {
     private func ignoreRemoteShutter() {
         sync.onRemoteTorchChange = nil
         sync.onRemoteZoomChange = nil
+        sync.onStartContinuousSweep = nil
+        sync.onStopContinuousSweep = nil
         sync.onScheduledShutter = { [weak self] _, _, _ in
             Task { @MainActor in
                 guard let self else { return }
@@ -159,7 +166,9 @@ struct RootView: View {
             case .active:
                 app.sync.appBecameActive()
                 Task { await app.store.refreshAll() }
-            case .background: app.sync.appEnteredBackground()
+            case .background:
+                app.camera.stopContinuousSweep(reason: .backgrounded)
+                app.sync.appEnteredBackground()
             default: break
             }
         }

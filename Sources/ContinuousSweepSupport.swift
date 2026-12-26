@@ -225,12 +225,22 @@ struct CaptureProfileCommand: Equatable {
 
 /// Validated Contract W3-B per-shot metadata for `capture_photo` / `fire_shutter` commands.
 struct RemoteCaptureRequest: Equatable {
+    static let allowedCalibrationUploadPath = "/api/rig/calibrate/upload"
+
     let shotId: String?
     let fireAtServerMs: Double?
     let ledMask: Int?
     let psGroupId: String?
     let lockAeWb: Bool?
     let depthSource: String?
+    let purpose: String?
+    let runId: String?
+    let uploadPath: String?
+    let refocusSweep: Bool
+
+    var isRigCalibration: Bool {
+        purpose == "rig_calibration" && uploadPath == Self.allowedCalibrationUploadPath && runId != nil
+    }
 
     /// Returns true if the request requires thermal safety protection (TrueDepth IR or 4-LED PS burst).
     var requiresStrictThermalGuard: Bool {
@@ -313,13 +323,116 @@ struct RemoteCaptureRequest: Equatable {
         let lockAeWb = msg["lock_ae_wb"] as? Bool
         let depthSource = normalizeDepthSource(msg["depth_source"] as? String)
 
+        let rawPurpose = (msg["purpose"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let purpose = (rawPurpose?.isEmpty == false) ? rawPurpose : nil
+
+        let runId: String?
+        if let rawRun = msg["run_id"] as? String {
+            let trimmed = rawRun.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                runId = nil
+            } else if ContinuousSweepConfig.isValidSweepId(trimmed) {
+                runId = trimmed
+            } else {
+                return nil
+            }
+        } else {
+            runId = nil
+        }
+
+        let rawUploadPath = (msg["upload_path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let uploadPath: String?
+        if purpose == "rig_calibration" {
+            guard rawUploadPath == Self.allowedCalibrationUploadPath, runId != nil else { return nil }
+            uploadPath = Self.allowedCalibrationUploadPath
+        } else {
+            uploadPath = nil
+        }
+        let refocusSweep = (msg["refocus_sweep"] as? Bool) ?? false
+
         return RemoteCaptureRequest(
             shotId: shotId,
             fireAtServerMs: fireAtServerMs,
             ledMask: ledMask,
             psGroupId: psGroupId,
             lockAeWb: lockAeWb,
-            depthSource: depthSource
+            depthSource: depthSource,
+            purpose: purpose,
+            runId: runId,
+            uploadPath: uploadPath,
+            refocusSweep: refocusSweep
+        )
+    }
+}
+
+/// Pure, macOS-testable snapshot of an active or completed Studio AutoRig calibration run.
+struct RigCalibrationRunState: Equatable {
+    let active: Bool
+    let phase: String
+    let status: String
+    let runId: String?
+    let ringIndex: Int
+    let ringCount: Int
+    let shotIndex: Int
+    let totalShots: Int
+    let completedShots: Int
+    let validShots: Int
+    let lastDetectedMarkers: Int
+    let pct: Int
+    let message: String
+    let rmsMm: Double?
+    let poseCount: Int?
+    let focal35mmEquiv: Double?
+    let markerPolarity: String?
+    let matLayout: String?
+    let calStatus: String?
+
+    static func parse(_ dict: [String: Any]) -> RigCalibrationRunState {
+        let active = (dict["active"] as? Bool) ?? false
+        let phase = (dict["phase"] as? String) ?? "idle"
+        let status = (dict["status"] as? String) ?? phase
+        let runId = dict["run_id"] as? String
+        let ringIndex = (dict["ring_index"] as? NSNumber)?.intValue ?? 0
+        let ringCount = (dict["ring_count"] as? NSNumber)?.intValue ?? 2
+        let shotIndex = (dict["shot_index"] as? NSNumber)?.intValue ?? 0
+        let totalShots = (dict["total_shots"] as? NSNumber)?.intValue ?? 12
+        let completedShots = (dict["completed_shots"] as? NSNumber)?.intValue ?? 0
+        let validShots = (dict["valid_shots"] as? NSNumber)?.intValue ?? 0
+        let lastMarkers = (dict["last_detected_markers"] as? NSNumber)?.intValue ?? 0
+        let pct = max(0, min(100, (dict["pct"] as? NSNumber)?.intValue ?? 0))
+        let message = (dict["message"] as? String) ?? ""
+
+        let cal = dict["rig_calibration"] as? [String: Any]
+        let rmsMm = (cal?["reprojection_rms_mm"] as? NSNumber)?.doubleValue
+            ?? (cal?["rms_mm"] as? NSNumber)?.doubleValue
+        let poseCount = (cal?["pose_count"] as? NSNumber)?.intValue
+            ?? (cal?["observation_count"] as? NSNumber)?.intValue
+        let solved = cal?["solved_intrinsics"] as? [String: Any]
+        let focal35 = (solved?["focal_35mm_equiv"] as? NSNumber)?.doubleValue
+        let polarity = (cal?["marker_polarity"] as? String) ?? (solved?["marker_polarity"] as? String)
+        let matLayout = (cal?["mat_layout"] as? String) ?? (solved?["mat_layout"] as? String)
+        let calStatus = cal?["status"] as? String
+
+        return RigCalibrationRunState(
+            active: active,
+            phase: phase,
+            status: status,
+            runId: runId,
+            ringIndex: ringIndex,
+            ringCount: ringCount,
+            shotIndex: shotIndex,
+            totalShots: totalShots,
+            completedShots: completedShots,
+            validShots: validShots,
+            lastDetectedMarkers: lastMarkers,
+            pct: pct,
+            message: message,
+            rmsMm: rmsMm,
+            poseCount: poseCount,
+            focal35mmEquiv: focal35,
+            markerPolarity: polarity,
+            matLayout: matLayout,
+            calStatus: calStatus
         )
     }
 }

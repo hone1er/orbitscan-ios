@@ -84,6 +84,27 @@ struct ProjectsView: View {
                 }
                 .listRowBackground(StudioTheme.card)
             }
+            if sync.studioReady {
+                Section {
+                    Button { app.openCalibration() } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "scope")
+                                .font(.title3.weight(.semibold))
+                                .foregroundStyle(StudioTheme.cyan)
+                                .frame(width: 32)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Calibrate AutoRig").font(.headline).foregroundStyle(Color.primary)
+                                Text("Isolated workspace — saves no photos to any project.")
+                                    .font(.caption)
+                                    .foregroundStyle(Color.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right").font(.caption.bold()).foregroundStyle(StudioTheme.muted)
+                        }
+                    }
+                }
+                .listRowBackground(StudioTheme.card)
+            }
             if !uploads.items.isEmpty {
                 Section {
                     Button { showUploads = true } label: {

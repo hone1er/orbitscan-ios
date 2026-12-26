@@ -55,6 +55,10 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     @Published private(set) var liveViewEnabled = false
     /// Active continuous-sweep identifier while a synchronized burst ring is running.
     @Published private(set) var activeContinuousSweepId: String?
+    /// Live state of the dedicated non-project AutoRig kinematic calibration flow.
+    @Published private(set) var rigCalibrationRun: RigCalibrationRunState?
+    /// True while this iPhone is attached to the dedicated `/ws/_rig_calibration` channel.
+    @Published private(set) var isOnCalibrationChannel = false
     /// False for older Studio versions, which have no live view.
     @Published private(set) var studioSupportsLiveView = false
     @Published private(set) var studioScanName: String?
@@ -118,6 +122,8 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     /// Contract W3-B capture profile & per-shot 4-LED/TrueDepth metadata hooks.
     var onSetCaptureProfile: ((CaptureProfileCommand) -> Void)?
     var onCapturePhotoRequest: ((RemoteCaptureRequest, Double, CaptureTarget) -> Void)?
+    /// Dedicated non-project calibration photo trigger (NEVER writes to UploadQueue or any project).
+    var onRigCalibrationCapture: ((RemoteCaptureRequest, Double) -> Void)?
     /// Every message Studio sends about the open project, on the main thread.
     let studioEvents = PassthroughSubject<(type: String, message: JSON), Never>()
 
@@ -1288,6 +1294,10 @@ final class OrbitSyncManager: NSObject, ObservableObject {
 
     /// Make sure the scan still exists, so a deleted one is explained instead of retried forever.
     private func checkScanThenOpenSocket(base: String, attempt: Int) {
+        if isOnCalibrationChannel {
+            openSocket(base: base, session: "_rig_calibration")
+            return
+        }
         guard let session = Self.encodedSessionPathSegment(sessionId),
               let url = URL(string: "\(base)/api/sessions/\(session)") else {
             waitForProject(base: base, attempt: attempt)
@@ -1357,6 +1367,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             "type": "hello",
             "supports_live_view": true,
             "supports_continuous_sweep": true,
+            "calibration_channel_supported": true,
             "instance_id": instanceId,
         ])
         sendStatus(resolution: lastReportedResolution)
@@ -1566,6 +1577,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             "resolution": resolution,
             "ready": cameraIsOpen,
             "supports_continuous_sweep": true,
+            "calibration_channel_supported": true,
             "continuous_sweep_active": activeContinuousSweepId != nil,
             "sensor_mode": lastSensorModeWire,
             "truedepth_available": lastTrueDepthAvailable,
@@ -1693,6 +1705,112 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             self.sendStatus(resolution: self.lastReportedResolution)
         }
         if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
+    }
+
+    // MARK: - Dedicated Non-Project AutoRig Calibration Channel
+
+    func connectCalibrationChannelIfNeeded() {
+        guard studioReady, let base = activeBase else { return }
+        guard !isOnCalibrationChannel else { return }
+        isOnCalibrationChannel = true
+        if sessionId.isEmpty {
+            wsTask?.cancel(with: .normalClosure, reason: nil)
+            wsTask = nil
+            isConnected = false
+            openSocket(base: base, session: "_rig_calibration")
+        }
+    }
+
+    func leaveCalibrationChannelIfNeeded() {
+        guard isOnCalibrationChannel else { return }
+        isOnCalibrationChannel = false
+        if sessionId.isEmpty {
+            wsTask?.cancel(with: .normalClosure, reason: nil)
+            wsTask = nil
+            isConnected = false
+            if wantsConnection {
+                rejoin()
+            }
+        }
+    }
+
+    func uploadCalibrationPhoto(
+        payload: CapturedPhotoPayload,
+        runId: String,
+        pairId: String,
+        completion: @escaping (Result<[String: Any], Error>) -> Void
+    ) {
+        guard let base = activeBase ?? validatedHTTPSBaseURL(),
+              let url = URL(string: "\(base)\(RemoteCaptureRequest.allowedCalibrationUploadPath)") else {
+            completion(.failure(StudioError.notConnected))
+            return
+        }
+        let boundary = "OrbitCal-\(UUID().uuidString)"
+        var body = Data()
+        func appendField(_ name: String, _ value: String) {
+            body.append("--\(boundary)\r\n".data(using: .utf8)!)
+            body.append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".data(using: .utf8)!)
+            body.append("\(value)\r\n".data(using: .utf8)!)
+        }
+        appendField("run_id", runId)
+        appendField("pair_id", pairId)
+        appendField("device_name", "\(UIDevice.current.name) (Calibration)")
+        if let camMeta = payload.cameraMeta { appendField("camera_meta", camMeta) }
+        if let motMeta = payload.motionMeta { appendField("motion_meta", motMeta) }
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(pairId).\(payload.fileExtension)\"\r\n".data(using: .utf8)!)
+        body.append("Content-Type: \(payload.mimeType)\r\n\r\n".data(using: .utf8)!)
+        body.append(payload.imageData)
+        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 25
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        applyAuthHeader(&request)
+        urlSession.uploadTask(with: request, from: body) { data, response, error in
+            if let error {
+                DispatchQueue.main.async { completion(.failure(error)) }
+                return
+            }
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let parsed = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+            DispatchQueue.main.async {
+                if (200..<300).contains(status) {
+                    completion(.success(parsed))
+                } else {
+                    let detail = (parsed["detail"] as? String) ?? "HTTP \(status)"
+                    completion(.failure(StudioError.refused(status, detail)))
+                }
+            }
+        }.resume()
+    }
+
+    func fetchRigCalibrationStatus() async -> [String: Any]? {
+        guard let data = try? await request("GET", "/api/rig/calibrate/status") else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+
+    func homeRig() async throws {
+        _ = try await request("POST", "/api/rig/jog", body: ["home": true], timeout: 60)
+    }
+
+    func startRigCalibration(matPreset: String, lensZoom: Double, phoneModel: String) async throws -> [String: Any] {
+        let data = try await request(
+            "POST",
+            "/api/rig/calibrate",
+            body: [
+                "mat_preset": matPreset,
+                "lens_zoom": String(format: "%.2f", lensZoom),
+                "phone_model": phoneModel,
+            ],
+            timeout: 180
+        )
+        return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+    }
+
+    func stopRigCalibration() async {
+        _ = try? await request("POST", "/api/rig/calibrate/stop", body: [:], timeout: 8)
     }
 
     // MARK: - Uploads (48MP HEIF + LiDAR Depth + Motion Telemetry)
@@ -1991,7 +2109,15 @@ final class OrbitSyncManager: NSObject, ObservableObject {
                 self.sessionFrameCount = msg["frame_count"] as? Int ?? 0
             }
         } else if type == "project_opened", let id = msg["session_id"] as? String {
-            DispatchQueue.main.async { self.projectOpened(id, name: msg["session_name"] as? String) }
+            DispatchQueue.main.async {
+                guard !self.isOnCalibrationChannel else { return }
+                self.projectOpened(id, name: msg["session_name"] as? String)
+            }
+        } else if type == "rig_calibration_update", let runDict = msg["calibration_run"] as? [String: Any] {
+            let parsed = RigCalibrationRunState.parse(runDict)
+            DispatchQueue.main.async {
+                self.rigCalibrationRun = parsed
+            }
         } else if type == "set_live_view", let enabled = msg["enabled"] as? Bool {
             DispatchQueue.main.async {
                 self.liveViewEnabled = enabled && self.isConnected
@@ -2004,6 +2130,25 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             }
         } else if type == "capture_photo" {
             if let req = RemoteCaptureRequest.parse(wsPayload: msg) {
+                if req.isRigCalibration {
+                    let skewBlock: (Double) -> Void = { [weak self] skew in
+                        DispatchQueue.main.async {
+                            self?.onRigCalibrationCapture?(req, skew)
+                        }
+                    }
+                    if let fireAtServerMs = req.fireAtServerMs {
+                        let targetLocalMs = fireAtServerMs - currentClockOffsetMs
+                        let delaySec = max(0.0, (targetLocalMs - Date().timeIntervalSince1970 * 1000.0) / 1000.0)
+                        DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + delaySec) { [weak self] in
+                            guard let self else { return }
+                            let actualServerMs = Date().timeIntervalSince1970 * 1000.0 + self.currentClockOffsetMs
+                            skewBlock(actualServerMs - fireAtServerMs)
+                        }
+                    } else {
+                        skewBlock(0.0)
+                    }
+                    return
+                }
                 let target = DispatchQueue.main.sync { self.captureTarget() }
                 if let fireAtServerMs = req.fireAtServerMs {
                     let targetLocalMs = fireAtServerMs - currentClockOffsetMs

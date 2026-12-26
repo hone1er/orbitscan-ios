@@ -34,6 +34,7 @@ final class AppModel: ObservableObject {
     let link: StudioLink
 
     @Published private(set) var cameraIsOpen = false
+    @Published private(set) var calibrationIsOpen = false
     @Published var path: [Screen] = []
 
     private var cameraIsConfigured = false
@@ -59,13 +60,19 @@ final class AppModel: ObservableObject {
             .removeDuplicates()
         autoScanActive.filter { $0 }
             .sink { [weak self] _ in self?.openCamera() }.store(in: &watchers)
+        sync.$rigCalibrationRun.compactMap { $0?.active }.removeDuplicates().filter { $0 }
+            .sink { [weak self] _ in self?.openCalibration() }.store(in: &watchers)
         // Continue where the user left off, once.
         store.$project.compactMap { $0?.id }.removeDuplicates()
             .sink { [weak self] _ in self?.projectShown() }.store(in: &watchers)
         sync.$needsProject.removeDuplicates().filter { $0 }
             .sink { [weak self] _ in self?.path = [] }.store(in: &watchers)
-        sync.$wantsConnection.combineLatest($cameraIsOpen, sync.uploads.$isSending, autoScanActive)
-            .map { wanted, camera, sending, scanning in scanning || camera || (wanted && sending) }
+        sync.$wantsConnection.combineLatest($cameraIsOpen, $calibrationIsOpen, sync.uploads.$isSending)
+            .combineLatest(autoScanActive)
+            .map { state, scanning in
+                let (wanted, camera, calibrating, sending) = state
+                return scanning || camera || calibrating || (wanted && sending)
+            }
             .removeDuplicates()
             // The screen locking would stop the camera, or the sending, in the middle.
             .sink { UIApplication.shared.isIdleTimerDisabled = $0 }.store(in: &watchers)
@@ -80,7 +87,36 @@ final class AppModel: ObservableObject {
         showedOpenProject = true
     }
 
+    func openCalibration() {
+        if cameraIsOpen { cameraIsOpen = false }
+        calibrationIsOpen = true
+        sync.connectCalibrationChannelIfNeeded()
+        if cameraIsConfigured {
+            camera.resumeSession()
+        } else {
+            cameraIsConfigured = true
+            camera.configure(mode: camera.sensorMode)
+        }
+    }
+
+    func closeCalibration() {
+        guard calibrationIsOpen else { return }
+        calibrationIsOpen = false
+        sync.cameraIsOpen = false
+        sync.onRigCalibrationCapture = nil
+        sync.leaveCalibrationChannelIfNeeded()
+        if camera.torchEnabled { camera.setTorch(enabled: false) }
+        ignoreRemoteShutter()
+        Task {
+            while camera.inFlightCaptureCount > 0 || camera.isShutterBusy || camera.isFocusingForCalibration {
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+            if !cameraIsOpen && !calibrationIsOpen { camera.pauseSession() }
+        }
+    }
+
     func openCamera() {
+        if calibrationIsOpen { closeCalibration() }
         guard !cameraIsOpen else { return }
         cameraIsOpen = true
         if cameraIsConfigured {
@@ -133,7 +169,15 @@ struct RootView: View {
 
     var body: some View {
         ZStack {
-            if app.cameraIsOpen {
+            if app.calibrationIsOpen {
+                RigCalibrationView(
+                    camera: app.camera,
+                    sync: app.sync,
+                    link: app.link,
+                    onDone: app.closeCalibration
+                )
+                .transition(.move(edge: .bottom))
+            } else if app.cameraIsOpen {
                 CaptureView(
                     camera: app.camera, sync: app.sync, uploads: app.sync.uploads, store: app.store, link: app.link,
                     onDone: app.closeCamera
@@ -159,6 +203,7 @@ struct RootView: View {
             }
         }
         .animation(.easeInOut(duration: 0.25), value: app.cameraIsOpen)
+        .animation(.easeInOut(duration: 0.25), value: app.calibrationIsOpen)
         .studioCanvas()
         .studioSheets(app.link, discovery: app.discovery)
         .modifier(ProblemAlert(store: app.store))

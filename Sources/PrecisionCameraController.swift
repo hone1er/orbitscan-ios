@@ -184,6 +184,8 @@ final class PrecisionCameraController: NSObject, ObservableObject {
     private static let depthStorageKey = "org.orbitscan.ios.depthCapture.v1"
     @Published var liveCenterDepthMeters: Float?
     @Published var isCapturingBracket = false
+    /// True while sweeping lens positions to lock sharp focus on the calibration platter rim.
+    @Published private(set) var isFocusingForCalibration = false
     /// True while a continuous 4K synchronized sweep burst is actively running.
     @Published private(set) var isContinuousSweepActive = false
     /// Count of frames emitted in the active continuous sweep ring.
@@ -266,6 +268,12 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         var latestMotion = MotionTelemetry()
         var currentLens = CameraLens.wide
         var currentZoomFactor = 1.0
+        var cachedIntrinsics: [[Double]]?
+        var cachedRefDims: [Double]?
+        var cachedIntrinsicsAt: CFTimeInterval = 0
+        var focusSweepSampling = false
+        var focusSweepScoreAccum: Double = 0
+        var focusSweepScoreCount: Int = 0
         var sweepActive = false
         var sweepUsesSynchronizer = false
         var sweepConfig: ContinuousSweepConfig?
@@ -573,7 +581,14 @@ final class PrecisionCameraController: NSObject, ObservableObject {
                 self.videoOutput.automaticallyConfiguresOutputBufferDimensions = false
                 self.videoOutput.deliversPreviewSizedOutputBuffers = true
                 self.videoOutput.setSampleBufferDelegate(self, queue: self.liveQueue)
-                self.videoOutput.connection(with: .video)?.isEnabled = self.liveWanted
+                if let videoConn = self.videoOutput.connection(with: .video) {
+                    if videoConn.isCameraIntrinsicMatrixDeliverySupported {
+                        videoConn.isCameraIntrinsicMatrixDeliveryEnabled = true
+                        videoConn.isEnabled = true
+                    } else {
+                        videoConn.isEnabled = self.liveWanted
+                    }
+                }
             }
 
             // Optional LiDAR / TrueDepth depth (gracefully skipped on non-Pro iPhones)
@@ -1384,6 +1399,145 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         } else {
             performLock()
         }
+    }
+
+    /// Runs a fast full-frame luma-gradient focus sweep across platter working distances and locks focus.
+    /// Solves empty black platters where center AF `(0.5, 0.5)` has zero contrast.
+    func runCalibrationFocusSweep(completion: ((Float) -> Void)? = nil) {
+        DispatchQueue.main.async { self.isFocusingForCalibration = true }
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            guard let dev = self.activeDevice, dev.isLockingFocusWithCustomLensPositionSupported else {
+                DispatchQueue.main.async {
+                    self.isFocusingForCalibration = false
+                    completion?(self.currentLensPosition)
+                }
+                return
+            }
+            if let videoConn = self.videoOutput.connection(with: .video) {
+                videoConn.isEnabled = true
+                if videoConn.isCameraIntrinsicMatrixDeliverySupported {
+                    videoConn.isCameraIntrinsicMatrixDeliveryEnabled = true
+                }
+            }
+            func waitForRunningAndSweep(_ attempt: Int) {
+                if self.session.isRunning || attempt >= 14 {
+                    startSweepLoop()
+                    return
+                }
+                self.sessionQueue.asyncAfter(deadline: .now() + 0.15) {
+                    waitForRunningAndSweep(attempt + 1)
+                }
+            }
+
+            func startSweepLoop() {
+                let currentLens = self.shared.withLockUnchecked { $0.currentLens }
+                let candidates: [Float] = (currentLens == .ultraWide)
+                    ? [0.66, 0.74, 0.80, 0.85, 0.90, 0.95]
+                    : [0.44, 0.52, 0.60, 0.70, 0.80, 0.88]
+
+                do {
+                    try dev.lockForConfiguration()
+                    if dev.isAutoFocusRangeRestrictionSupported {
+                        dev.autoFocusRangeRestriction = .near
+                    }
+                    dev.unlockForConfiguration()
+                } catch {}
+
+                var bestPos: Float = dev.lensPosition
+                var bestScore: Double = -1.0
+
+                func finishSweep() {
+                    do {
+                        try dev.lockForConfiguration()
+                        dev.setFocusModeLocked(lensPosition: max(0.0, min(1.0, bestPos)), completionHandler: nil)
+                        dev.unlockForConfiguration()
+                    } catch {}
+                    self.sessionQueue.asyncAfter(deadline: .now() + 0.14) {
+                        DispatchQueue.main.async {
+                            self.currentLensPosition = bestPos
+                            self.focusLocked = true
+                            self.isFocusingForCalibration = false
+                            self.lastStatus = String(format: "Cal Focus Locked %.2f", bestPos)
+                            completion?(bestPos)
+                        }
+                    }
+                }
+
+                func step(_ idx: Int) {
+                    guard idx < candidates.count else {
+                        finishSweep()
+                        return
+                    }
+                    let pos = candidates[idx]
+                    do {
+                        try dev.lockForConfiguration()
+                        dev.setFocusModeLocked(lensPosition: pos, completionHandler: nil)
+                        dev.unlockForConfiguration()
+                    } catch {
+                        step(idx + 1)
+                        return
+                    }
+                    // Let voice-coil motor settle, then sample ~110 ms of full-frame luma gradient energy.
+                    self.sessionQueue.asyncAfter(deadline: .now() + 0.11) {
+                        self.shared.withLockUnchecked { s in
+                            s.focusSweepScoreAccum = 0
+                            s.focusSweepScoreCount = 0
+                            s.focusSweepSampling = true
+                        }
+                        self.sessionQueue.asyncAfter(deadline: .now() + 0.11) {
+                            let score = self.shared.withLockUnchecked { s -> Double in
+                                s.focusSweepSampling = false
+                                guard s.focusSweepScoreCount > 0 else { return -1.0 }
+                                return s.focusSweepScoreAccum / Double(s.focusSweepScoreCount)
+                            }
+                            if score > bestScore {
+                                bestScore = score
+                                bestPos = pos
+                            }
+                            step(idx + 1)
+                        }
+                    }
+                }
+
+                step(0)
+            }
+
+            waitForRunningAndSweep(0)
+        }
+    }
+
+    private static func computeFullFrameLumaSharpness(_ pixelBuffer: CVPixelBuffer) -> Double {
+        guard CVPixelBufferGetPlaneCount(pixelBuffer) >= 1 else { return 0.0 }
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) else { return 0.0 }
+        let width = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
+        let height = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
+        let bpr = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+        guard width >= 16, height >= 16 else { return 0.0 }
+
+        let ptr = base.assumingMemoryBound(to: UInt8.self)
+        var energy: Double = 0.0
+        var count: Double = 0.0
+        let stepY = max(2, height / 90)
+        let stepX = max(2, width / 120)
+        var y = 2
+        while y < height - 2 {
+            let row = ptr.advanced(by: y * bpr)
+            let rowDown = ptr.advanced(by: (y + 2) * bpr)
+            var x = 2
+            while x < width - 2 {
+                let v = Double(row[x])
+                let dx = Double(row[x + 2]) - v
+                let dy = Double(rowDown[x]) - v
+                energy += dx * dx + dy * dy
+                count += 1.0
+                x += stepX
+            }
+            y += stepY
+        }
+        return count > 0 ? energy / count : 0.0
     }
 
     /// Capture a single full-resolution 48MP HEIF (or ProRAW pipeline HEIF) photo with optional LiDAR/TrueDepth depth + motion telemetry.
@@ -2287,7 +2441,13 @@ extension PrecisionCameraController: AVCapturePhotoCaptureDelegate {
                 captureRotationAngle: snapshot.captureRotationAngle
             )
         }
-        let calMeta = extractCalibrationMetadata(from: photo.cameraCalibrationData ?? photo.depthData?.cameraCalibrationData)
+        var calMeta = extractCalibrationMetadata(from: photo.cameraCalibrationData ?? photo.depthData?.cameraCalibrationData)
+        if calMeta.intrinsics == nil {
+            let cached = shared.withLockUnchecked { ($0.cachedIntrinsics, $0.cachedRefDims) }
+            if let k = cached.0 {
+                calMeta = (k, cached.1)
+            }
+        }
         let exifExposure: Double? = {
             if let exif = photo.metadata[kCGImagePropertyExifDictionary as String] as? [String: Any],
                let num = exif[kCGImagePropertyExifExposureTime as String] as? NSNumber {
@@ -2469,12 +2629,39 @@ extension PrecisionCameraController: AVCaptureVideoDataOutputSampleBufferDelegat
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
+        let now = CACurrentMediaTime()
+        if let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) {
+            let shouldCache = shared.withLockUnchecked {
+                $0.cachedIntrinsics == nil || (now - $0.cachedIntrinsicsAt) >= 0.35
+            }
+            if shouldCache {
+                let meta = extractSampleBufferIntrinsics(
+                    sampleBuffer,
+                    pixelWidth: CVPixelBufferGetWidth(pixels),
+                    pixelHeight: CVPixelBufferGetHeight(pixels)
+                )
+                if let k = meta.intrinsics {
+                    shared.withLockUnchecked { s in
+                        s.cachedIntrinsics = k
+                        s.cachedRefDims = meta.refDims
+                        s.cachedIntrinsicsAt = now
+                    }
+                }
+            }
+            let sampling = shared.withLockUnchecked { $0.focusSweepSampling }
+            if sampling {
+                let score = Self.computeFullFrameLumaSharpness(pixels)
+                shared.withLockUnchecked { s in
+                    s.focusSweepScoreAccum += score
+                    s.focusSweepScoreCount += 1
+                }
+            }
+        }
         let sweepFallback = shared.withLockUnchecked { $0.sweepActive && !$0.sweepUsesSynchronizer }
         if sweepFallback {
             handleSweepSampleBuffer(sampleBuffer, depthData: nil)
             return
         }
-        let now = CACurrentMediaTime()
         guard now - lastLiveFrameTime >= liveInterval,
               let onLiveFrame,
               let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }

@@ -356,4 +356,53 @@ do {
     check((obj["exposure_s"] as? Double) == 0.002, "camera_meta emits exposure_s")
 }
 
+// 9. Dedicated non-project AutoRig calibration capture request & state parsing
+do {
+    let calReq = RemoteCaptureRequest.parse(wsPayload: [
+        "type": "capture_photo",
+        "purpose": "rig_calibration",
+        "run_id": "rcal_abc123",
+        "upload_path": "/api/rig/calibrate/upload",
+        "pair_id": "rcal_r1_01",
+        "lock_ae_wb": true,
+        "refocus_sweep": true,
+    ])
+    check(calReq != nil && calReq!.isRigCalibration, "valid rig_calibration capture request parses")
+    check(calReq?.refocusSweep == true, "refocus_sweep preserved on rig_calibration request")
+    check(calReq?.uploadPath == "/api/rig/calibrate/upload", "allowlisted calibration upload path preserved")
+
+    check(RemoteCaptureRequest.parse(wsPayload: [
+        "type": "capture_photo",
+        "purpose": "rig_calibration",
+        "run_id": "rcal_abc123",
+        "upload_path": "/api/sessions/evil/upload",
+        "pair_id": "rcal_r1_01",
+    ]) == nil, "non-allowlisted calibration upload_path rejected")
+    check(RemoteCaptureRequest.parse(wsPayload: [
+        "type": "capture_photo",
+        "purpose": "rig_calibration",
+        "upload_path": "/api/rig/calibrate/upload",
+        "pair_id": "rcal_r1_01",
+    ]) == nil, "rig_calibration missing run_id rejected")
+
+    let state = RigCalibrationRunState.parse([
+        "active": false,
+        "phase": "done",
+        "status": "completed",
+        "pct": 100,
+        "completed_shots": 12,
+        "total_shots": 12,
+        "rig_calibration": [
+            "reprojection_rms_mm": 0.14,
+            "pose_count": 12,
+            "status": "green",
+            "marker_polarity": "inverted",
+            "mat_layout": "xl_450_platter",
+            "solved_intrinsics": ["focal_35mm_equiv": 13.7],
+        ],
+    ])
+    check(!state.active && state.phase == "done" && state.rmsMm == 0.14, "RigCalibrationRunState parses completion")
+    check(state.markerPolarity == "inverted" && state.focal35mmEquiv == 13.7, "RigCalibrationRunState parses solved optics & polarity")
+}
+
 print("All continuous sweep & calibration checks passed")

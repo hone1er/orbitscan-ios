@@ -1507,7 +1507,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         }
     }
 
-    private static func computeFullFrameLumaSharpness(_ pixelBuffer: CVPixelBuffer) -> Double {
+    private static func computeFullFrameLumaSharpness(_ pixelBuffer: CVPixelBuffer, rotationDegrees: Int = 90) -> Double {
         guard CVPixelBufferGetPlaneCount(pixelBuffer) >= 1 else { return 0.0 }
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
@@ -1517,17 +1517,18 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         let bpr = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
         guard width >= 16, height >= 16 else { return 0.0 }
 
+        let roi = CalibrationFocusROI.sensorRect(width: width, height: height, rotationDegrees: rotationDegrees)
         let ptr = base.assumingMemoryBound(to: UInt8.self)
         var energy: Double = 0.0
         var count: Double = 0.0
-        let stepY = max(2, height / 90)
-        let stepX = max(2, width / 120)
-        var y = 2
-        while y < height - 2 {
+        let stepY = max(2, (roi.maxY - roi.minY) / 90)
+        let stepX = max(2, (roi.maxX - roi.minX) / 120)
+        var y = roi.minY
+        while y < roi.maxY {
             let row = ptr.advanced(by: y * bpr)
             let rowDown = ptr.advanced(by: (y + 2) * bpr)
-            var x = 2
-            while x < width - 2 {
+            var x = roi.minX
+            while x < roi.maxX {
                 let v = Double(row[x])
                 let dx = Double(row[x + 2]) - v
                 let dy = Double(rowDown[x]) - v
@@ -2650,7 +2651,7 @@ extension PrecisionCameraController: AVCaptureVideoDataOutputSampleBufferDelegat
             }
             let sampling = shared.withLockUnchecked { $0.focusSweepSampling }
             if sampling {
-                let score = Self.computeFullFrameLumaSharpness(pixels)
+                let score = Self.computeFullFrameLumaSharpness(pixels, rotationDegrees: liveRotation)
                 shared.withLockUnchecked { s in
                     s.focusSweepScoreAccum += score
                     s.focusSweepScoreCount += 1

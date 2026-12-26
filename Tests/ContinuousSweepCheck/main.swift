@@ -403,6 +403,82 @@ do {
     ])
     check(!state.active && state.phase == "done" && state.rmsMm == 0.14, "RigCalibrationRunState parses completion")
     check(state.markerPolarity == "inverted" && state.focal35mmEquiv == 13.7, "RigCalibrationRunState parses solved optics & polarity")
+
+    // Default 3-ring / 18-shot XL fallback on empty dict
+    let emptyState = RigCalibrationRunState.parse([:])
+    check(emptyState.ringCount == 3 && emptyState.totalShots == 18, "RigCalibrationRunState defaults to 3 rings / 18 shots")
+    check(emptyState.rmsMm == nil && emptyState.turntableSlipWarning == nil, "RigCalibrationRunState empty optional fields are nil")
+
+    // Full c384481 payload with kinematic metrics, sag, arm_scale_note, turntable_slip_warning, and bool/NaN guards
+    let fullState = RigCalibrationRunState.parse([
+        "active": false,
+        "phase": "done",
+        "status": "completed",
+        "pct": 100,
+        "completed_shots": 18,
+        "total_shots": 18,
+        "rig_calibration": [
+            "kinematic_surface_rms_mm": 1.089,
+            "reprojection_rms_mm": 2.312,
+            "rms_mm": 2.312,
+            "kinematic_reproj_rms_4k_px": 7.08,
+            "rotation_rms_deg": 0.30,
+            "pose_count": 18,
+            "status": "fail",
+            "marker_polarity": "inverted",
+            "mat_layout": "xl_450_platter",
+            "elevation_arm": [
+                "angle_scale": 1.0171,
+                "sag_cos_deg": -5.33,
+            ],
+            "arm_scale_note": "Compensated +1.7% elevation arm travel scaling.",
+            "turntable_slip_warning": "Detected 1 turntable step slip > 1.5°.",
+            "solved_intrinsics": ["focal_35mm_equiv": 25.12],
+        ],
+    ])
+    check(fullState.rmsMm != nil && approx(fullState.rmsMm!, 1.089), "kinematic_surface_rms_mm takes precedence over rms_mm")
+    check(fullState.camCenterRmsMm != nil && approx(fullState.camCenterRmsMm!, 2.312), "camCenterRmsMm parses rms_mm")
+    check(fullState.kinematicReprojRms4kPx != nil && approx(fullState.kinematicReprojRms4kPx!, 7.08), "kinematic_reproj_rms_4k_px parses")
+    check(fullState.rotationRmsDeg != nil && approx(fullState.rotationRmsDeg!, 0.30), "rotation_rms_deg parses")
+    check(fullState.armAngleScale != nil && approx(fullState.armAngleScale!, 1.0171), "elevation_arm.angle_scale parses")
+    check(fullState.armSagCosDeg != nil && approx(fullState.armSagCosDeg!, -5.33), "elevation_arm.sag_cos_deg parses")
+    check(fullState.armScaleNote == "Compensated +1.7% elevation arm travel scaling.", "arm_scale_note parses")
+    check(fullState.turntableSlipWarning == "Detected 1 turntable step slip > 1.5°.", "turntable_slip_warning parses")
+    check(fullState.calStatus == "fail", "fail calStatus preserved")
+
+    let badNumerics = RigCalibrationRunState.parse([
+        "rig_calibration": [
+            "kinematic_surface_rms_mm": true,
+            "kinematic_reproj_rms_4k_px": Double.nan,
+            "rotation_rms_deg": Double.infinity,
+            "rms_mm": false,
+            "arm_scale_note": "   ",
+            "turntable_slip_warning": "",
+        ],
+    ])
+    check(badNumerics.rmsMm == nil && badNumerics.kinematicReprojRms4kPx == nil && badNumerics.rotationRmsDeg == nil && badNumerics.camCenterRmsMm == nil,
+          "bool and non-finite kinematic numerics rejected")
+    check(badNumerics.armScaleNote == nil && badNumerics.turntableSlipWarning == nil,
+          "blank/whitespace note and warning normalized to nil")
+
+    // Orientation-aware platter focus ROI mapping (1920x1080)
+    let r0 = CalibrationFocusROI.sensorRect(width: 1920, height: 1080, rotationDegrees: 0)
+    check(r0.minX == 115 && r0.maxX == 1804 && r0.minY == 216 && r0.maxY == 1015, "focus ROI 0 deg maps visual platter rect")
+
+    let r90 = CalibrationFocusROI.sensorRect(width: 1920, height: 1080, rotationDegrees: 90)
+    check(r90.minX == 384 && r90.maxX == 1804 && r90.minY == 64 && r90.maxY == 1015, "focus ROI 90 deg skips sensor-left room wall")
+
+    let r180 = CalibrationFocusROI.sensorRect(width: 1920, height: 1080, rotationDegrees: 180)
+    check(r180.minX == 115 && r180.maxX == 1804 && r180.minY == 64 && r180.maxY == 864, "focus ROI 180 deg skips sensor-bottom room wall")
+
+    let r270 = CalibrationFocusROI.sensorRect(width: 1920, height: 1080, rotationDegrees: 270)
+    check(r270.minX == 115 && r270.maxX == 1536 && r270.minY == 64 && r270.maxY == 1015, "focus ROI 270 deg skips sensor-right room wall")
+
+    check(CalibrationFocusROI.sensorRect(width: 1920, height: 1080, rotationDegrees: -90) == r270, "focus ROI normalizes -90 deg to 270 deg")
+    check(CalibrationFocusROI.sensorRect(width: 1920, height: 1080, rotationDegrees: 450) == r90, "focus ROI normalizes 450 deg to 90 deg")
+
+    let tiny = CalibrationFocusROI.sensorRect(width: 8, height: 8, rotationDegrees: 90)
+    check(tiny == CalibrationFocusROI.PixelRect(minX: 0, maxX: 6, minY: 0, maxY: 6), "focus ROI tiny buffer falls back safely")
 }
 
 print("All continuous sweep & calibration checks passed")

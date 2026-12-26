@@ -365,6 +365,53 @@ struct RemoteCaptureRequest: Equatable {
     }
 }
 
+/// Orientation-aware platter focus ROI mapper for `CVPixelBuffer` luma sharpness scoring.
+/// Excludes the upper 20% of the visual frame (background room wall clutter) on low-elevation rings.
+enum CalibrationFocusROI {
+    struct PixelRect: Equatable {
+        let minX: Int
+        let maxX: Int
+        let minY: Int
+        let maxY: Int
+    }
+
+    static func sensorRect(width: Int, height: Int, rotationDegrees: Int) -> PixelRect {
+        guard width >= 16, height >= 16 else {
+            return PixelRect(minX: 0, maxX: max(0, width - 2), minY: 0, maxY: max(0, height - 2))
+        }
+        let q = (((rotationDegrees % 360) + 360 + 45) / 90) % 4 * 90
+        let xFracLo: Double
+        let xFracHi: Double
+        let yFracLo: Double
+        let yFracHi: Double
+        switch q {
+        case 0:
+            xFracLo = 0.06; xFracHi = 0.94
+            yFracLo = 0.20; yFracHi = 0.94
+        case 90:
+            xFracLo = 0.20; xFracHi = 0.94
+            yFracLo = 0.06; yFracHi = 0.94
+        case 180:
+            xFracLo = 0.06; xFracHi = 0.94
+            yFracLo = 0.06; yFracHi = 0.80
+        case 270:
+            xFracLo = 0.06; xFracHi = 0.80
+            yFracLo = 0.06; yFracHi = 0.94
+        default:
+            xFracLo = 0.06; xFracHi = 0.94
+            yFracLo = 0.20; yFracHi = 0.94
+        }
+
+        let maxXLimit = width - 2
+        let maxYLimit = height - 2
+        let minX = max(2, min(maxXLimit - 1, Int((Double(width) * xFracLo).rounded(.down))))
+        let maxX = max(minX + 1, min(maxXLimit, Int((Double(width) * xFracHi).rounded(.down))))
+        let minY = max(2, min(maxYLimit - 1, Int((Double(height) * yFracLo).rounded(.down))))
+        let maxY = max(minY + 1, min(maxYLimit, Int((Double(height) * yFracHi).rounded(.down))))
+        return PixelRect(minX: minX, maxX: maxX, minY: minY, maxY: maxY)
+    }
+}
+
 /// Pure, macOS-testable snapshot of an active or completed Studio AutoRig calibration run.
 struct RigCalibrationRunState: Equatable {
     let active: Bool
@@ -386,6 +433,28 @@ struct RigCalibrationRunState: Equatable {
     let markerPolarity: String?
     let matLayout: String?
     let calStatus: String?
+    let kinematicReprojRms4kPx: Double?
+    let rotationRmsDeg: Double?
+    let camCenterRmsMm: Double?
+    let armAngleScale: Double?
+    let armSagCosDeg: Double?
+    let armScaleNote: String?
+    let turntableSlipWarning: String?
+
+    private static func finiteDouble(_ raw: Any?) -> Double? {
+        if raw is Bool { return nil }
+        guard let num = raw as? NSNumber else { return nil }
+        if CFGetTypeID(num) == CFBooleanGetTypeID() { return nil }
+        let val = num.doubleValue
+        return val.isFinite ? val : nil
+    }
+
+    private static func nonEmptyString(_ raw: Any?) -> String? {
+        guard let s = (raw as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else {
+            return nil
+        }
+        return s
+    }
 
     static func parse(_ dict: [String: Any]) -> RigCalibrationRunState {
         let active = (dict["active"] as? Bool) ?? false
@@ -393,9 +462,9 @@ struct RigCalibrationRunState: Equatable {
         let status = (dict["status"] as? String) ?? phase
         let runId = dict["run_id"] as? String
         let ringIndex = (dict["ring_index"] as? NSNumber)?.intValue ?? 0
-        let ringCount = (dict["ring_count"] as? NSNumber)?.intValue ?? 2
+        let ringCount = (dict["ring_count"] as? NSNumber)?.intValue ?? 3
         let shotIndex = (dict["shot_index"] as? NSNumber)?.intValue ?? 0
-        let totalShots = (dict["total_shots"] as? NSNumber)?.intValue ?? 12
+        let totalShots = (dict["total_shots"] as? NSNumber)?.intValue ?? 18
         let completedShots = (dict["completed_shots"] as? NSNumber)?.intValue ?? 0
         let validShots = (dict["valid_shots"] as? NSNumber)?.intValue ?? 0
         let lastMarkers = (dict["last_detected_markers"] as? NSNumber)?.intValue ?? 0
@@ -403,15 +472,24 @@ struct RigCalibrationRunState: Equatable {
         let message = (dict["message"] as? String) ?? ""
 
         let cal = dict["rig_calibration"] as? [String: Any]
-        let rmsMm = (cal?["reprojection_rms_mm"] as? NSNumber)?.doubleValue
-            ?? (cal?["rms_mm"] as? NSNumber)?.doubleValue
+        let rmsMm = finiteDouble(cal?["kinematic_surface_rms_mm"])
+            ?? finiteDouble(cal?["reprojection_rms_mm"])
+            ?? finiteDouble(cal?["rms_mm"])
         let poseCount = (cal?["pose_count"] as? NSNumber)?.intValue
             ?? (cal?["observation_count"] as? NSNumber)?.intValue
         let solved = cal?["solved_intrinsics"] as? [String: Any]
-        let focal35 = (solved?["focal_35mm_equiv"] as? NSNumber)?.doubleValue
-        let polarity = (cal?["marker_polarity"] as? String) ?? (solved?["marker_polarity"] as? String)
-        let matLayout = (cal?["mat_layout"] as? String) ?? (solved?["mat_layout"] as? String)
-        let calStatus = cal?["status"] as? String
+        let focal35 = finiteDouble(solved?["focal_35mm_equiv"])
+        let polarity = nonEmptyString(cal?["marker_polarity"]) ?? nonEmptyString(solved?["marker_polarity"])
+        let matLayout = nonEmptyString(cal?["mat_layout"]) ?? nonEmptyString(solved?["mat_layout"])
+        let calStatus = nonEmptyString(cal?["status"])
+        let kinReproj4k = finiteDouble(cal?["kinematic_reproj_rms_4k_px"])
+        let rotRmsDeg = finiteDouble(cal?["rotation_rms_deg"])
+        let camCenterRmsMm = finiteDouble(cal?["rms_mm"])
+        let elevArm = cal?["elevation_arm"] as? [String: Any]
+        let armAngleScale = finiteDouble(elevArm?["angle_scale"])
+        let armSagCosDeg = finiteDouble(elevArm?["sag_cos_deg"])
+        let armScaleNote = nonEmptyString(cal?["arm_scale_note"])
+        let turntableSlipWarning = nonEmptyString(cal?["turntable_slip_warning"])
 
         return RigCalibrationRunState(
             active: active,
@@ -432,7 +510,14 @@ struct RigCalibrationRunState: Equatable {
             focal35mmEquiv: focal35,
             markerPolarity: polarity,
             matLayout: matLayout,
-            calStatus: calStatus
+            calStatus: calStatus,
+            kinematicReprojRms4kPx: kinReproj4k,
+            rotationRmsDeg: rotRmsDeg,
+            camCenterRmsMm: camCenterRmsMm,
+            armAngleScale: armAngleScale,
+            armSagCosDeg: armSagCosDeg,
+            armScaleNote: armScaleNote,
+            turntableSlipWarning: turntableSlipWarning
         )
     }
 }

@@ -198,7 +198,7 @@ struct RigCalibrationView: View {
                         startRun()
                     } label: {
                         Label(
-                            run?.phase == "done" ? "Re-Run Calibration" : "Start 30s Calibration",
+                            run?.phase == "done" ? "Re-Run Calibration" : "Start Calibration",
                             systemImage: "scope"
                         )
                         .font(.subheadline.weight(.bold))
@@ -226,14 +226,38 @@ struct RigCalibrationView: View {
     }
 
     private func resultCard(run: RigCalibrationRunState, rms: Double) -> some View {
-        let passed = (run.calStatus == "green" || run.calStatus == "amber" || rms <= 0.50)
+        let statusLower = run.calStatus?.lowercased()
+        let badgeColor: Color
+        if let st = statusLower {
+            badgeColor = st == "green" ? .green : (st == "amber" ? .orange : .red)
+        } else {
+            badgeColor = rms <= 0.50 ? .green : .orange
+        }
+
+        var detailParts: [String] = []
+        if let r4k = run.kinematicReprojRms4kPx {
+            detailParts.append(String(format: "2D Reproj %.2f px @4K", r4k))
+        }
+        if let rot = run.rotationRmsDeg {
+            detailParts.append(String(format: "Rot %.2f°", rot))
+        }
+        if let sc = run.armAngleScale {
+            detailParts.append(String(format: "Arm Scale %.4f×", sc))
+        }
+        if let sag = run.armSagCosDeg, abs(sag) >= 0.1 {
+            detailParts.append(String(format: "Arm Sag %+.1f°", sag))
+        }
+        if let cam = run.camCenterRmsMm, abs(cam - rms) >= 0.01 {
+            detailParts.append(String(format: "Cam ±%.2f mm", cam))
+        }
+
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text(String(format: "RMS ±%.2f mm", rms))
                     .font(.headline.monospacedDigit())
-                    .foregroundStyle(passed ? Color.green : Color.orange)
+                    .foregroundStyle(badgeColor)
                 if let st = run.calStatus {
-                    StudioBadge(text: st.uppercased(), color: passed ? .green : .orange)
+                    StudioBadge(text: st.uppercased(), color: badgeColor)
                 }
                 Spacer()
                 if let n = run.poseCount {
@@ -241,6 +265,34 @@ struct RigCalibrationView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+            }
+            if !detailParts.isEmpty {
+                Text(detailParts.joined(separator: " · "))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.9))
+            }
+            if let note = run.armScaleNote {
+                Text(note)
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            }
+            if let warning = run.turntableSlipWarning {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                    Text(warning)
+                        .font(.caption2)
+                        .foregroundStyle(.white)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.red.opacity(0.22), in: RoundedRectangle(cornerRadius: 8))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .strokeBorder(Color.red.opacity(0.65), lineWidth: 1)
+                )
             }
             HStack(spacing: 12) {
                 if let f35 = run.focal35mmEquiv {

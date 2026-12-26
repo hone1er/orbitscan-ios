@@ -1765,7 +1765,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = 25
+        request.timeoutInterval = 30
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         applyAuthHeader(&request)
         urlSession.uploadTask(with: request, from: body) { data, response, error in
@@ -1804,7 +1804,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
                 "lens_zoom": String(format: "%.2f", lensZoom),
                 "phone_model": phoneModel,
             ],
-            timeout: 180
+            timeout: 240
         )
         return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     }

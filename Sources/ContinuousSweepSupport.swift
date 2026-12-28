@@ -541,6 +541,26 @@ enum CalibrationFocusROI {
     }
 }
 
+/// Pure, macOS-testable formatter for iOS battery telemetry reported to OrbitScan Studio.
+enum BatteryTelemetryFormatter {
+    static func normalizedPercent(level: Float) -> Int? {
+        guard level.isFinite, level >= 0.0, level <= 1.0 else {
+            return nil
+        }
+        return max(0, min(100, Int((Double(level) * 100.0).rounded())))
+    }
+
+    static func wireState(rawState: String) -> String? {
+        let low = rawState.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch low {
+        case "charging", "full", "unplugged":
+            return low
+        default:
+            return nil
+        }
+    }
+}
+
 /// Pure, macOS-testable snapshot of an active or completed Studio AutoRig calibration run.
 struct RigCalibrationRunState: Equatable {
     let active: Bool

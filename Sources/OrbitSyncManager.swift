@@ -219,6 +219,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     private var lastFocusSource = "auto"
     private var lastFocusPosition: Double?
     private var lastExposureBias = 0.0
+    private var batteryObservers: [NSObjectProtocol] = []
     private var cameraStateWork: DispatchWorkItem?
     private let lock = NSLock()
 
@@ -283,6 +284,39 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             self.networkChanged()
         }
         pathMonitor.start(queue: .main)
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        let nc = NotificationCenter.default
+        for name in [UIDevice.batteryLevelDidChangeNotification, UIDevice.batteryStateDidChangeNotification] {
+            let token = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                guard let self, self.isConnected else { return }
+                self.sendStatus(resolution: self.lastReportedResolution)
+            }
+            batteryObservers.append(token)
+        }
+    }
+
+    deinit {
+        for token in batteryObservers {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
+    private func currentBatteryFields() -> [String: Any] {
+        var fields: [String: Any] = [:]
+        if let pct = BatteryTelemetryFormatter.normalizedPercent(level: UIDevice.current.batteryLevel) {
+            fields["battery_pct"] = pct
+        }
+        let rawState: String
+        switch UIDevice.current.batteryState {
+        case .charging: rawState = "charging"
+        case .full: rawState = "full"
+        case .unplugged: rawState = "unplugged"
+        default: rawState = ""
+        }
+        if let wire = BatteryTelemetryFormatter.wireState(rawState: rawState) {
+            fields["battery_state"] = wire
+        }
+        return fields
     }
 
     /// Strict HTTPS-only base URL validator (blocks cleartext `http://` / `ws://` and credentials in URL).
@@ -1374,13 +1408,15 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         studioSupportsLiveView = false
         studioScanName = nil
         statusMessage = "Connected · Syncing clock…"
-        sendJSON([
+        var helloPayload: [String: Any] = [
             "type": "hello",
             "supports_live_view": true,
             "supports_continuous_sweep": true,
             "calibration_channel_supported": true,
             "instance_id": instanceId,
-        ])
+        ]
+        helloPayload.merge(currentBatteryFields()) { _, new in new }
+        sendJSON(helloPayload)
         sendStatus(resolution: lastReportedResolution)
         runClockSyncBurst()
         if let base = activeBase {
@@ -1581,7 +1617,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
 
     func sendStatus(resolution: String) {
         lastReportedResolution = resolution
-        sendJSON([
+        var statusPayload: [String: Any] = [
             "type": "device_status",
             "device_name": "\(UIDevice.current.name) (Native 48MP)",
             "rtt_ms": round(rttMs * 10) / 10,
@@ -1608,7 +1644,9 @@ final class OrbitSyncManager: NSObject, ObservableObject {
                 ? Self.twoDecimals(lastFocusPosition!) as Any
                 : "auto",
             "exposure_bias": Self.twoDecimals(lastExposureBias),
-        ])
+        ]
+        statusPayload.merge(currentBatteryFields()) { _, new in new }
+        sendJSON(statusPayload)
     }
 
     // MARK: - Continuous Sweep Lifecycle (Main Thread)

@@ -526,6 +526,19 @@ do {
     check(uwPlan.maxPos == 0.90 && uwPlan.minPos == 0.52, "ultrawide sweep plan bounds")
     let telePlan = CalibrationFocusROI.sweepPlan(isUltraWide: false, isTelephoto: true)
     check(telePlan.maxPos == 0.80 && telePlan.minPos == 0.24, "telephoto sweep plan bounds")
+
+    // Battery telemetry formatter
+    check(BatteryTelemetryFormatter.normalizedPercent(level: -1.0) == nil, "battery -1.0 unknown returns nil")
+    check(BatteryTelemetryFormatter.normalizedPercent(level: 0.0) == 0, "battery 0.0 returns 0")
+    check(BatteryTelemetryFormatter.normalizedPercent(level: 0.504) == 50, "battery 0.504 rounds to 50")
+    check(BatteryTelemetryFormatter.normalizedPercent(level: 1.0) == 100, "battery 1.0 returns 100")
+    check(BatteryTelemetryFormatter.normalizedPercent(level: 1.2) == nil, "battery >1.0 returns nil")
+    check(BatteryTelemetryFormatter.normalizedPercent(level: Float.nan) == nil, "battery NaN returns nil")
+    check(BatteryTelemetryFormatter.normalizedPercent(level: Float.infinity) == nil, "battery Inf returns nil")
+    check(BatteryTelemetryFormatter.wireState(rawState: "Charging") == "charging", "battery charging normalized")
+    check(BatteryTelemetryFormatter.wireState(rawState: " full ") == "full", "battery full normalized")
+    check(BatteryTelemetryFormatter.wireState(rawState: "unplugged") == "unplugged", "battery unplugged normalized")
+    check(BatteryTelemetryFormatter.wireState(rawState: "unknown") == nil, "battery unknown returns nil")
 }
 
 print("All continuous sweep & calibration checks passed")

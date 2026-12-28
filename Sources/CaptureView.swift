@@ -98,6 +98,13 @@ struct CaptureView: View {
         let sensorMode: String
         let trueDepthAvailable: Bool
         let aeWbLocked: Bool
+        let focusSupported: Bool
+        let exposureBiasSupported: Bool
+        let focusLocked: Bool
+        let focusBusy: Bool
+        let focusSource: String
+        let lockedFocusPos: Double?
+        let exposureBias: Double
     }
 
     private var remoteControls: RemoteControls {
@@ -108,7 +115,14 @@ struct CaptureView: View {
             stops: camera.zoomStops.map(\.zoom),
             sensorMode: camera.sensorMode.wireValue,
             trueDepthAvailable: camera.trueDepthAvailable,
-            aeWbLocked: camera.aeWbLocked
+            aeWbLocked: camera.aeWbLocked,
+            focusSupported: camera.focusSupported,
+            exposureBiasSupported: camera.exposureBiasSupported,
+            focusLocked: camera.focusLocked,
+            focusBusy: camera.isFocusingForCalibration,
+            focusSource: camera.focusSource,
+            lockedFocusPos: camera.focusLocked ? (Double(camera.currentLensPosition) * 100.0).rounded() / 100.0 : nil,
+            exposureBias: (Double(camera.currentExposureBias) * 100.0).rounded() / 100.0
         )
     }
 
@@ -122,7 +136,14 @@ struct CaptureView: View {
             zoomStops: now.stops,
             sensorMode: now.sensorMode,
             trueDepthAvailable: now.trueDepthAvailable,
-            aeWbLocked: now.aeWbLocked
+            aeWbLocked: now.aeWbLocked,
+            focusSupported: now.focusSupported,
+            exposureBiasSupported: now.exposureBiasSupported,
+            focusLocked: now.focusLocked,
+            focusBusy: now.focusBusy,
+            focusSource: now.focusSource,
+            focusPosition: now.lockedFocusPos,
+            exposureBias: now.exposureBias
         )
     }
 
@@ -255,6 +276,16 @@ struct CaptureView: View {
             }
             sync.onRemoteZoomChange = { zoom in
                 camera.setRemoteZoom(zoom)
+                sendRemoteControls()
+            }
+            sync.onRemoteFocusChange = { cmd in
+                camera.applyRemoteFocus(cmd) { pos, locked, source in
+                    sync.sendFocusComplete(lensPosition: pos, locked: locked, source: source)
+                    sendRemoteControls()
+                }
+            }
+            sync.onRemoteExposureBiasChange = { ev in
+                camera.applyRemoteExposureBias(ev)
                 sendRemoteControls()
             }
             camera.onLiveFrame = { jpeg in
@@ -1007,12 +1038,19 @@ struct CaptureView: View {
                 }
             }
         } else {
-            camera.captureFullResolutionPhoto(shotId: shotId, remoteMeta: remoteMeta, started: photoStarted, exposed: onExposed) { name, payload in
-                guard let name, let payload else {
-                    photoNotTaken()
-                    return
+            let runCapture = {
+                camera.captureFullResolutionPhoto(shotId: shotId, remoteMeta: remoteMeta, started: photoStarted, exposed: onExposed) { name, payload in
+                    guard let name, let payload else {
+                        photoNotTaken()
+                        return
+                    }
+                    sync.uploadCapture(payload: payload, shotId: name, skewMs: skewMs, target: target)
                 }
-                sync.uploadCapture(payload: payload, shotId: name, skewMs: skewMs, target: target)
+            }
+            if remoteMeta?.refocusSweep == true {
+                camera.focusOnPlatter(forCalibration: false) { _ in runCapture() }
+            } else {
+                runCapture()
             }
         }
     }

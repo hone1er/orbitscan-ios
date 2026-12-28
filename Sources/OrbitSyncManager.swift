@@ -116,6 +116,10 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     var onRemoteTorchChange: ((Bool) -> Void)?
     /// The zoom as the user reads it: 1 is the main camera's full view.
     var onRemoteZoomChange: ((Double) -> Void)?
+    /// Studio-initiated remote focus (`auto`, `platter`, `point`, or locked lens position).
+    var onRemoteFocusChange: ((RemoteFocusCommand) -> Void)?
+    /// Studio-initiated exposure target bias (EV stops).
+    var onRemoteExposureBiasChange: ((Float) -> Void)?
     /// Continuous-sweep lifecycle hooks (invoked on the main thread).
     var onStartContinuousSweep: ((ContinuousSweepConfig, CaptureTarget) -> Void)?
     var onStopContinuousSweep: ((String, ContinuousSweepLifecycle.StopReason) -> Void)?
@@ -208,6 +212,13 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     private var lastSensorModeWire = "rear48MP"
     private var lastTrueDepthAvailable = false
     private var lastAeWbLocked = false
+    private var lastFocusSupported = false
+    private var lastExposureBiasSupported = false
+    private var lastFocusLocked = false
+    private var lastFocusBusy = false
+    private var lastFocusSource = "auto"
+    private var lastFocusPosition: Double?
+    private var lastExposureBias = 0.0
     private var cameraStateWork: DispatchWorkItem?
     private let lock = NSLock()
 
@@ -1562,6 +1573,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
                 cameraStateWork?.cancel()
                 cameraStateWork = nil
                 (lastTorchEnabled, lastTorchAvailable, lastZoomStops) = (false, false, [])
+                lastFocusBusy = false
             }
             sendStatus(resolution: lastReportedResolution)
         }
@@ -1587,6 +1599,15 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             "torch_available": lastTorchAvailable,
             "zoom_factor": Self.twoDecimals(lastZoomFactor),
             "zoom_stops": lastZoomStops.map(Self.twoDecimals),
+            "focus_supported": lastFocusSupported,
+            "exposure_bias_supported": lastExposureBiasSupported,
+            "focus_locked": lastFocusLocked,
+            "focus_busy": lastFocusBusy,
+            "focus_source": lastFocusSource,
+            "focus_position": (lastFocusLocked && lastFocusPosition != nil)
+                ? Self.twoDecimals(lastFocusPosition!) as Any
+                : "auto",
+            "exposure_bias": Self.twoDecimals(lastExposureBias),
         ])
     }
 
@@ -1673,7 +1694,14 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         zoomStops: [Double],
         sensorMode: String? = nil,
         trueDepthAvailable: Bool? = nil,
-        aeWbLocked: Bool? = nil
+        aeWbLocked: Bool? = nil,
+        focusSupported: Bool? = nil,
+        exposureBiasSupported: Bool? = nil,
+        focusLocked: Bool? = nil,
+        focusBusy: Bool? = nil,
+        focusSource: String? = nil,
+        focusPosition: Double? = nil,
+        exposureBias: Double? = nil
     ) {
         lastReportedResolution = resolution
         lastTorchEnabled = torchEnabled
@@ -1683,6 +1711,17 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         if let sensorMode, !sensorMode.isEmpty { lastSensorModeWire = sensorMode }
         if let trueDepthAvailable { lastTrueDepthAvailable = trueDepthAvailable }
         if let aeWbLocked { lastAeWbLocked = aeWbLocked }
+        if let focusSupported { lastFocusSupported = focusSupported }
+        if let exposureBiasSupported { lastExposureBiasSupported = exposureBiasSupported }
+        if let focusLocked { lastFocusLocked = focusLocked }
+        if let focusBusy { lastFocusBusy = focusBusy }
+        if let focusSource, !focusSource.isEmpty { lastFocusSource = focusSource }
+        if let focusPosition, focusPosition.isFinite {
+            lastFocusPosition = max(0.0, min(1.0, focusPosition))
+        } else if focusLocked == false {
+            lastFocusPosition = nil
+        }
+        if let exposureBias, exposureBias.isFinite { lastExposureBias = exposureBias }
         guard cameraStateWork == nil else { return }
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
@@ -1691,6 +1730,33 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         }
         cameraStateWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+    }
+
+    func sendFocusComplete(lensPosition: Float?, locked: Bool, source: String) {
+        let work = {
+            self.lastFocusLocked = locked
+            self.lastFocusBusy = false
+            self.lastFocusSource = source
+            if locked, let lensPosition, lensPosition.isFinite {
+                self.lastFocusPosition = max(0.0, min(1.0, Double(lensPosition)))
+            } else if !locked {
+                self.lastFocusPosition = nil
+            }
+            if self.isConnected {
+                self.sendJSON([
+                    "type": "focus_complete",
+                    "focus_supported": self.lastFocusSupported,
+                    "focus_locked": self.lastFocusLocked,
+                    "focus_busy": false,
+                    "focus_source": self.lastFocusSource,
+                    "focus_position": (self.lastFocusLocked && self.lastFocusPosition != nil)
+                        ? Self.twoDecimals(self.lastFocusPosition!) as Any
+                        : "auto",
+                ])
+            }
+            self.sendStatus(resolution: self.lastReportedResolution)
+        }
+        if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
     }
 
     /// Notify Studio when a thermal-state safety abort stops TrueDepth IR or a 4-LED burst.
@@ -2202,6 +2268,16 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         } else if type == "set_zoom", let zoom = msg["zoom"] as? Double, zoom.isFinite, zoom >= 0.25, zoom <= 20 {
             DispatchQueue.main.async {
                 self.onRemoteZoomChange?(zoom)
+            }
+        } else if type == "set_focus", let cmd = RemoteFocusCommand.parse(wsPayload: msg) {
+            DispatchQueue.main.async {
+                self.onRemoteFocusChange?(cmd)
+            }
+        } else if type == "set_exposure_bias",
+                  let rawEv = msg["ev_bias"], !(rawEv is Bool),
+                  let ev = (rawEv as? NSNumber)?.doubleValue, ev.isFinite, ev >= -2.0, ev <= 2.0 {
+            DispatchQueue.main.async {
+                self.onRemoteExposureBiasChange?(Float(ev))
             }
         } else if type == "frame_added", let frameCount = msg["frame_count"] as? Int {
             DispatchQueue.main.async {

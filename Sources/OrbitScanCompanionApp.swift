@@ -149,6 +149,17 @@ final class AppModel: ObservableObject {
     private func ignoreRemoteShutter() {
         sync.onRemoteTorchChange = nil
         sync.onRemoteZoomChange = nil
+        sync.onRemoteExposureBiasChange = nil
+        sync.onRemoteFocusChange = { [weak self] cmd in
+            Task { @MainActor in
+                guard let self else { return }
+                self.openCamera()
+                try? await Task.sleep(for: .milliseconds(350))
+                self.camera.applyRemoteFocus(cmd) { pos, locked, source in
+                    self.sync.sendFocusComplete(lensPosition: pos, locked: locked, source: source)
+                }
+            }
+        }
         sync.onStartContinuousSweep = nil
         sync.onStopContinuousSweep = nil
         sync.onSetCaptureProfile = nil

@@ -479,6 +479,53 @@ do {
 
     let tiny = CalibrationFocusROI.sensorRect(width: 8, height: 8, rotationDegrees: 90)
     check(tiny == CalibrationFocusROI.PixelRect(minX: 0, maxX: 6, minY: 0, maxY: 6), "focus ROI tiny buffer falls back safely")
+
+    // RemoteFocusCommand parsing (auto, platter, point, manual, and strict rejections)
+    check(RemoteFocusCommand.parse(wsPayload: ["focus_position": "auto"]) == .auto, "set_focus auto parses")
+    check(RemoteFocusCommand.parse(wsPayload: ["focus_position": "PLATTER"]) == .platter, "set_focus platter parses case-insensitively")
+    check(RemoteFocusCommand.parse(wsPayload: ["focus_position": 0.58]) == .locked(0.58), "set_focus numeric parses")
+    check(RemoteFocusCommand.parse(wsPayload: ["focus_position": 0]) == .locked(0.0), "set_focus 0 parses")
+    check(RemoteFocusCommand.parse(wsPayload: ["focus_position": 1.0]) == .locked(1.0), "set_focus 1.0 parses")
+    check(RemoteFocusCommand.parse(wsPayload: ["focus_position": "point", "x": 0.4, "y": 0.7]) == .point(x: 0.4, y: 0.7), "set_focus point parses")
+    check(RemoteFocusCommand.parse(wsPayload: ["focus_position": "point", "x": 0.4]) == nil, "set_focus point rejects missing y")
+    check(RemoteFocusCommand.parse(wsPayload: ["focus_position": "point", "x": true, "y": 0.5]) == nil, "set_focus point rejects bool")
+    check(RemoteFocusCommand.parse(wsPayload: ["focus_position": "point", "x": -0.01, "y": 0.5]) == nil, "set_focus point rejects negative x")
+    check(RemoteFocusCommand.parse(wsPayload: ["focus_position": "point", "x": 0.5, "y": 1.01]) == nil, "set_focus point rejects y > 1")
+    check(RemoteFocusCommand.parse(wsPayload: ["focus_position": "point", "x": Double.nan, "y": 0.5]) == nil, "set_focus point rejects NaN")
+    check(RemoteFocusCommand.parse(wsPayload: ["focus_position": true]) == nil, "set_focus rejects bool")
+    check(RemoteFocusCommand.parse(wsPayload: ["focus_position": -0.1]) == nil, "set_focus rejects negative numeric")
+    check(RemoteFocusCommand.parse(wsPayload: ["focus_position": 1.2]) == nil, "set_focus rejects > 1 numeric")
+    check(RemoteFocusCommand.parse(wsPayload: ["focus_position": "manual"]) == nil, "set_focus rejects invalid string")
+
+    // Platter-weighted focus ROI (excludes top 22% background wall + outer 10% side clutter)
+    let p0 = CalibrationFocusROI.platterSensorRect(width: 1000, height: 1000, rotationDegrees: 0)
+    check(p0.minX == 100 && p0.maxX == 900 && p0.minY == 220 && p0.maxY == 940, "platter ROI 0 deg")
+    let p90 = CalibrationFocusROI.platterSensorRect(width: 1000, height: 1000, rotationDegrees: 90)
+    check(p90.minX == 220 && p90.maxX == 940 && p90.minY == 100 && p90.maxY == 900, "platter ROI 90 deg")
+    let p180 = CalibrationFocusROI.platterSensorRect(width: 1000, height: 1000, rotationDegrees: 180)
+    check(p180.minX == 100 && p180.maxX == 900 && p180.minY == 60 && p180.maxY == 780, "platter ROI 180 deg")
+    let p270 = CalibrationFocusROI.platterSensorRect(width: 1000, height: 1000, rotationDegrees: 270)
+    check(p270.minX == 60 && p270.maxX == 780 && p270.minY == 100 && p270.maxY == 900, "platter ROI 270 deg")
+
+    // Visual point -> sensor point rotation mapping
+    let pt0 = CalibrationFocusROI.visualPointToSensorPoint(x: 0.25, y: 0.80, rotationDegrees: 0)!
+    check(approx(pt0.sx, 0.25) && approx(pt0.sy, 0.80), "point map 0 deg")
+    let pt90 = CalibrationFocusROI.visualPointToSensorPoint(x: 0.25, y: 0.80, rotationDegrees: 90)!
+    check(approx(pt90.sx, 0.80) && approx(pt90.sy, 0.75), "point map 90 deg")
+    let pt180 = CalibrationFocusROI.visualPointToSensorPoint(x: 0.25, y: 0.80, rotationDegrees: 180)!
+    check(approx(pt180.sx, 0.75) && approx(pt180.sy, 0.20), "point map 180 deg")
+    let pt270 = CalibrationFocusROI.visualPointToSensorPoint(x: 0.25, y: 0.80, rotationDegrees: 270)!
+    check(approx(pt270.sx, 0.20) && approx(pt270.sy, 0.25), "point map 270 deg")
+    check(CalibrationFocusROI.visualPointToSensorPoint(x: -0.1, y: 0.5, rotationDegrees: 0) == nil, "point map rejects out-of-range")
+    check(CalibrationFocusROI.visualPointToSensorPoint(x: Double.infinity, y: 0.5, rotationDegrees: 0) == nil, "point map rejects infinity")
+
+    // Near-range sweep plan strictly excludes distant background >= 0.85 on wide lens
+    let widePlan = CalibrationFocusROI.sweepPlan(isUltraWide: false, isTelephoto: false)
+    check(widePlan.maxPos <= 0.80 && widePlan.coarse.allSatisfy { $0 <= 0.80 && $0 >= 0.28 }, "wide sweep plan excludes distant background")
+    let uwPlan = CalibrationFocusROI.sweepPlan(isUltraWide: true, isTelephoto: false)
+    check(uwPlan.maxPos == 0.90 && uwPlan.minPos == 0.52, "ultrawide sweep plan bounds")
+    let telePlan = CalibrationFocusROI.sweepPlan(isUltraWide: false, isTelephoto: true)
+    check(telePlan.maxPos == 0.80 && telePlan.minPos == 0.24, "telephoto sweep plan bounds")
 }
 
 print("All continuous sweep & calibration checks passed")

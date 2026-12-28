@@ -365,6 +365,53 @@ struct RemoteCaptureRequest: Equatable {
     }
 }
 
+/// Validated remote `set_focus` command received from OrbitScan Studio over WebSocket.
+enum RemoteFocusCommand: Equatable {
+    case auto
+    case platter
+    case locked(Float)
+    case point(x: Double, y: Double)
+
+    static func parse(wsPayload msg: [String: Any]) -> RemoteFocusCommand? {
+        guard let raw = msg["focus_position"] else { return nil }
+        if raw is Bool || raw is NSNull { return nil }
+        if let s = raw as? String {
+            let low = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if low == "auto" { return .auto }
+            if low == "platter" { return .platter }
+            if low == "point" {
+                guard let fx = parseUnitDouble(msg["x"]), let fy = parseUnitDouble(msg["y"]) else {
+                    return nil
+                }
+                return .point(x: fx, y: fy)
+            }
+            return nil
+        }
+        if let d = parseUnitDouble(raw) {
+            return .locked(Float(d))
+        }
+        return nil
+    }
+
+    private static func parseUnitDouble(_ raw: Any?) -> Double? {
+        guard let raw, !(raw is Bool), !(raw is NSNull) else { return nil }
+        let val: Double
+        if let d = raw as? Double {
+            val = d
+        } else if let f = raw as? Float {
+            val = Double(f)
+        } else if let i = raw as? Int {
+            val = Double(i)
+        } else if let n = raw as? NSNumber {
+            val = n.doubleValue
+        } else {
+            return nil
+        }
+        guard val.isFinite, val >= 0.0, val <= 1.0 else { return nil }
+        return val
+    }
+}
+
 /// Orientation-aware platter focus ROI mapper for `CVPixelBuffer` luma sharpness scoring.
 /// Excludes the upper 20% of the visual frame (background room wall clutter) on low-elevation rings.
 enum CalibrationFocusROI {
@@ -373,6 +420,88 @@ enum CalibrationFocusROI {
         let maxX: Int
         let minY: Int
         let maxY: Int
+    }
+
+    struct FocusSweepPlan: Equatable {
+        let coarse: [Float]
+        let minPos: Float
+        let maxPos: Float
+        let fineDelta: Float
+    }
+
+    static func sweepPlan(isUltraWide: Bool, isTelephoto: Bool) -> FocusSweepPlan {
+        if isUltraWide {
+            return FocusSweepPlan(
+                coarse: [0.58, 0.66, 0.74, 0.80, 0.86],
+                minPos: 0.52,
+                maxPos: 0.90,
+                fineDelta: 0.03
+            )
+        }
+        if isTelephoto {
+            return FocusSweepPlan(
+                coarse: [0.30, 0.42, 0.54, 0.64, 0.74],
+                minPos: 0.24,
+                maxPos: 0.80,
+                fineDelta: 0.04
+            )
+        }
+        return FocusSweepPlan(
+            coarse: [0.34, 0.44, 0.52, 0.60, 0.68, 0.76],
+            minPos: 0.28,
+            maxPos: 0.80,
+            fineDelta: 0.04
+        )
+    }
+
+    static func platterSensorRect(width: Int, height: Int, rotationDegrees: Int) -> PixelRect {
+        guard width >= 16, height >= 16 else {
+            return PixelRect(minX: 0, maxX: max(0, width - 2), minY: 0, maxY: max(0, height - 2))
+        }
+        let q = (((rotationDegrees % 360) + 360 + 45) / 90) % 4 * 90
+        let xFracLo: Double
+        let xFracHi: Double
+        let yFracLo: Double
+        let yFracHi: Double
+        switch q {
+        case 0:
+            xFracLo = 0.10; xFracHi = 0.90
+            yFracLo = 0.22; yFracHi = 0.94
+        case 90:
+            xFracLo = 0.22; xFracHi = 0.94
+            yFracLo = 0.10; yFracHi = 0.90
+        case 180:
+            xFracLo = 0.10; xFracHi = 0.90
+            yFracLo = 0.06; yFracHi = 0.78
+        case 270:
+            xFracLo = 0.06; xFracHi = 0.78
+            yFracLo = 0.10; yFracHi = 0.90
+        default:
+            xFracLo = 0.10; xFracHi = 0.90
+            yFracLo = 0.22; yFracHi = 0.94
+        }
+
+        let maxXLimit = width - 2
+        let maxYLimit = height - 2
+        let minX = max(2, min(maxXLimit - 1, Int((Double(width) * xFracLo).rounded(.down))))
+        let maxX = max(minX + 1, min(maxXLimit, Int((Double(width) * xFracHi).rounded(.down))))
+        let minY = max(2, min(maxYLimit - 1, Int((Double(height) * yFracLo).rounded(.down))))
+        let maxY = max(minY + 1, min(maxYLimit, Int((Double(height) * yFracHi).rounded(.down))))
+        return PixelRect(minX: minX, maxX: maxX, minY: minY, maxY: maxY)
+    }
+
+    static func visualPointToSensorPoint(x: Double, y: Double, rotationDegrees: Int) -> (sx: Double, sy: Double)? {
+        guard x.isFinite, y.isFinite, x >= 0.0, x <= 1.0, y >= 0.0, y <= 1.0 else {
+            return nil
+        }
+        let q = (((rotationDegrees % 360) + 360 + 45) / 90) % 4 * 90
+        switch q {
+        case 0: return (x, y)
+        case 90: return (y, 1.0 - x)
+        case 180: return (1.0 - x, 1.0 - y)
+        case 270: return (1.0 - y, x)
+        default: return (x, y)
+        }
     }
 
     static func sensorRect(width: Int, height: Int, rotationDegrees: Int) -> PixelRect {

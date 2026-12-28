@@ -145,6 +145,10 @@ final class PrecisionCameraController: NSObject, ObservableObject {
     @Published var exposureLocked = false
     @Published var focusLocked = false
     @Published var whiteBalanceLocked = false
+    @Published private(set) var focusSupported = false
+    @Published private(set) var exposureBiasSupported = false
+    @Published private(set) var currentExposureBias: Float = 0.0
+    @Published private(set) var focusSource: String = "auto"
     var aeWbLocked: Bool { exposureLocked && whiteBalanceLocked }
     /// Called on the main thread when `.serious`/`.critical` thermal state aborts TrueDepth IR or a 4-LED burst.
     var onThermalAbort: ((String) -> Void)?
@@ -272,6 +276,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         var cachedRefDims: [Double]?
         var cachedIntrinsicsAt: CFTimeInterval = 0
         var focusSweepSampling = false
+        var focusSweepForCalibration = true
         var focusSweepScoreAccum: Double = 0
         var focusSweepScoreCount: Int = 0
         var sweepActive = false
@@ -547,6 +552,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
             self.activeDevice = cam
             self.lensInUse = lens
             self.lensZoom = 1
+            self.shared.withLockUnchecked { $0.currentLens = lens }
             Self.startFresh(cam)
 
             var resolvedDimText = "--"
@@ -610,6 +616,9 @@ final class PrecisionCameraController: NSObject, ObservableObject {
             let maxExp = min(0.5, CMTimeGetSeconds(fmt.maxExposureDuration))
             let maxZoom = Double(fmt.videoMaxZoomFactor)
             let hasTorch = cam.hasTorch && cam.isTorchAvailable
+            let hasFocusLock = cam.isLockingFocusWithCustomLensPositionSupported
+            let hasEvBias = cam.minExposureTargetBias < cam.maxExposureTargetBias
+            let initialEvBias = cam.exposureTargetBias
             let depthOnLens = self.depthOnLens
             let lensZooms = Self.rearLensZooms
 
@@ -639,6 +648,10 @@ final class PrecisionCameraController: NSObject, ObservableObject {
                 self.maxShutterSeconds = max(minExp * 2, maxExp)
                 self.torchAvailable = hasTorch
                 self.torchEnabled = false
+                self.focusSupported = hasFocusLock
+                self.exposureBiasSupported = hasEvBias
+                self.currentExposureBias = initialEvBias
+                self.focusSource = "auto"
                 self.exposureLocked = false
                 self.focusLocked = false
                 self.whiteBalanceLocked = false
@@ -660,6 +673,9 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         guard (try? device.lockForConfiguration()) != nil else { return }
         device.videoZoomFactor = 1
         let center = CGPoint(x: 0.5, y: 0.5)
+        if device.position == .back && device.isAutoFocusRangeRestrictionSupported {
+            device.autoFocusRangeRestriction = .near
+        }
         if device.isFocusPointOfInterestSupported { device.focusPointOfInterest = center }
         if device.isFocusModeSupported(.continuousAutoFocus) { device.focusMode = .continuousAutoFocus }
         if device.isExposurePointOfInterestSupported { device.exposurePointOfInterest = center }
@@ -1183,6 +1199,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
                 DispatchQueue.main.async {
                     self.currentLensPosition = clamped
                     self.focusLocked = true
+                    self.focusSource = "manual"
                     self.lastStatus = String(format: "Manual Focus %.2f", clamped)
                 }
             }
@@ -1197,9 +1214,13 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         guard let dev = activeDevice, dev.isFocusModeSupported(.continuousAutoFocus) else { return }
         do {
             try dev.lockForConfiguration()
+            if dev.position == .back && dev.isAutoFocusRangeRestrictionSupported {
+                dev.autoFocusRangeRestriction = .near
+            }
             dev.focusMode = .continuousAutoFocus
             dev.unlockForConfiguration()
             focusLocked = false
+            focusSource = "auto"
             lastStatus = "Auto Focus"
         } catch {
             lastStatus = "Focus error: \(error.localizedDescription)"
@@ -1401,113 +1422,286 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         }
     }
 
-    /// Runs a fast full-frame luma-gradient focus sweep across platter working distances and locks focus.
-    /// Solves empty black platters where center AF `(0.5, 0.5)` has zero contrast.
+    /// Runs a fast platter-weighted luma-gradient focus sweep across working distances and locks focus.
+    /// Solves empty black platters and prevents distant room walls from stealing focus on low-elevation rings.
     func runCalibrationFocusSweep(completion: ((Float) -> Void)? = nil) {
-        DispatchQueue.main.async { self.isFocusingForCalibration = true }
-        sessionQueue.async { [weak self] in
-            guard let self else { return }
-            guard let dev = self.activeDevice, dev.isLockingFocusWithCustomLensPositionSupported else {
-                DispatchQueue.main.async {
-                    self.isFocusingForCalibration = false
-                    completion?(self.currentLensPosition)
-                }
+        focusOnPlatter(forCalibration: true, completion: completion)
+    }
+
+    func focusOnPlatter(forCalibration: Bool = false, completion: ((Float) -> Void)? = nil) {
+        onMain {
+            if self.isFocusingForCalibration {
+                completion?(self.currentLensPosition)
                 return
             }
-            if let videoConn = self.videoOutput.connection(with: .video) {
-                videoConn.isEnabled = true
-                if videoConn.isCameraIntrinsicMatrixDeliverySupported {
-                    videoConn.isCameraIntrinsicMatrixDeliveryEnabled = true
-                }
-            }
-            func waitForRunningAndSweep(_ attempt: Int) {
-                if self.session.isRunning || attempt >= 14 {
-                    startSweepLoop()
+            self.isFocusingForCalibration = true
+            self.sessionQueue.async { [weak self] in
+                guard let self else { return }
+                guard let dev = self.activeDevice, dev.isLockingFocusWithCustomLensPositionSupported else {
+                    DispatchQueue.main.async {
+                        self.isFocusingForCalibration = false
+                        completion?(self.currentLensPosition)
+                    }
                     return
                 }
-                self.sessionQueue.asyncAfter(deadline: .now() + 0.15) {
-                    waitForRunningAndSweep(attempt + 1)
-                }
-            }
-
-            func startSweepLoop() {
-                let currentLens = self.shared.withLockUnchecked { $0.currentLens }
-                let candidates: [Float] = (currentLens == .ultraWide)
-                    ? [0.66, 0.74, 0.80, 0.85, 0.90, 0.95]
-                    : [0.44, 0.52, 0.60, 0.70, 0.80, 0.88]
-
-                do {
-                    try dev.lockForConfiguration()
-                    if dev.isAutoFocusRangeRestrictionSupported {
-                        dev.autoFocusRangeRestriction = .near
+                if let videoConn = self.videoOutput.connection(with: .video) {
+                    videoConn.isEnabled = true
+                    if videoConn.isCameraIntrinsicMatrixDeliverySupported {
+                        videoConn.isCameraIntrinsicMatrixDeliveryEnabled = true
                     }
-                    dev.unlockForConfiguration()
-                } catch {}
+                }
+                func waitForRunningAndSweep(_ attempt: Int) {
+                    if self.session.isRunning || attempt >= 14 {
+                        startSweepLoop()
+                        return
+                    }
+                    self.sessionQueue.asyncAfter(deadline: .now() + 0.15) {
+                        waitForRunningAndSweep(attempt + 1)
+                    }
+                }
 
-                var bestPos: Float = dev.lensPosition
-                var bestScore: Double = -1.0
+                func startSweepLoop() {
+                    let plan = CalibrationFocusROI.sweepPlan(
+                        isUltraWide: self.lensInUse == .ultraWide,
+                        isTelephoto: self.lensInUse == .telephoto
+                    )
+                    let coarseCandidates = plan.coarse
 
-                func finishSweep() {
                     do {
                         try dev.lockForConfiguration()
-                        dev.setFocusModeLocked(lensPosition: max(0.0, min(1.0, bestPos)), completionHandler: nil)
+                        if dev.isAutoFocusRangeRestrictionSupported {
+                            dev.autoFocusRangeRestriction = .near
+                        }
                         dev.unlockForConfiguration()
                     } catch {}
-                    self.sessionQueue.asyncAfter(deadline: .now() + 0.14) {
-                        DispatchQueue.main.async {
-                            self.currentLensPosition = bestPos
-                            self.focusLocked = true
-                            self.isFocusingForCalibration = false
-                            self.lastStatus = String(format: "Cal Focus Locked %.2f", bestPos)
-                            completion?(bestPos)
+
+                    var bestPos: Float = max(plan.minPos, min(plan.maxPos, dev.lensPosition))
+                    var bestScore: Double = -1.0
+
+                    func finishSweep() {
+                        let finalPos = max(plan.minPos, min(plan.maxPos, bestPos))
+                        do {
+                            try dev.lockForConfiguration()
+                            dev.setFocusModeLocked(lensPosition: finalPos, completionHandler: nil)
+                            dev.unlockForConfiguration()
+                        } catch {}
+                        if let videoConn = self.videoOutput.connection(with: .video),
+                           !self.liveWanted && !videoConn.isCameraIntrinsicMatrixDeliverySupported {
+                            videoConn.isEnabled = false
+                        }
+                        self.sessionQueue.asyncAfter(deadline: .now() + 0.14) {
+                            DispatchQueue.main.async {
+                                self.currentLensPosition = finalPos
+                                self.focusLocked = true
+                                self.focusSource = "platter"
+                                self.isFocusingForCalibration = false
+                                self.lastStatus = String(
+                                    format: forCalibration ? "Cal Focus Locked %.2f" : "Platter Focus Locked %.2f",
+                                    finalPos
+                                )
+                                completion?(finalPos)
+                            }
                         }
                     }
-                }
 
-                func step(_ idx: Int) {
-                    guard idx < candidates.count else {
-                        finishSweep()
-                        return
-                    }
-                    let pos = candidates[idx]
-                    do {
-                        try dev.lockForConfiguration()
-                        dev.setFocusModeLocked(lensPosition: pos, completionHandler: nil)
-                        dev.unlockForConfiguration()
-                    } catch {
-                        step(idx + 1)
-                        return
-                    }
-                    // Let voice-coil motor settle, then sample ~110 ms of full-frame luma gradient energy.
-                    self.sessionQueue.asyncAfter(deadline: .now() + 0.11) {
-                        self.shared.withLockUnchecked { s in
-                            s.focusSweepScoreAccum = 0
-                            s.focusSweepScoreCount = 0
-                            s.focusSweepSampling = true
+                    func samplePositions(_ positions: [Float], _ idx: Int, done: @escaping () -> Void) {
+                        guard idx < positions.count else {
+                            done()
+                            return
+                        }
+                        let pos = positions[idx]
+                        do {
+                            try dev.lockForConfiguration()
+                            dev.setFocusModeLocked(lensPosition: max(0.0, min(1.0, pos)), completionHandler: nil)
+                            dev.unlockForConfiguration()
+                        } catch {
+                            samplePositions(positions, idx + 1, done: done)
+                            return
                         }
                         self.sessionQueue.asyncAfter(deadline: .now() + 0.11) {
-                            let score = self.shared.withLockUnchecked { s -> Double in
-                                s.focusSweepSampling = false
-                                guard s.focusSweepScoreCount > 0 else { return -1.0 }
-                                return s.focusSweepScoreAccum / Double(s.focusSweepScoreCount)
+                            self.shared.withLockUnchecked { s in
+                                s.focusSweepForCalibration = forCalibration
+                                s.focusSweepScoreAccum = 0
+                                s.focusSweepScoreCount = 0
+                                s.focusSweepSampling = true
                             }
-                            if score > bestScore {
-                                bestScore = score
-                                bestPos = pos
+                            self.sessionQueue.asyncAfter(deadline: .now() + 0.11) {
+                                let score = self.shared.withLockUnchecked { s -> Double in
+                                    s.focusSweepSampling = false
+                                    guard s.focusSweepScoreCount > 0 else { return -1.0 }
+                                    return s.focusSweepScoreAccum / Double(s.focusSweepScoreCount)
+                                }
+                                if score > bestScore {
+                                    bestScore = score
+                                    bestPos = pos
+                                }
+                                samplePositions(positions, idx + 1, done: done)
                             }
-                            step(idx + 1)
+                        }
+                    }
+
+                    samplePositions(coarseCandidates, 0) {
+                        let lo = max(plan.minPos, bestPos - plan.fineDelta)
+                        let hi = min(plan.maxPos, bestPos + plan.fineDelta)
+                        var fine: [Float] = []
+                        if abs(lo - bestPos) >= 0.005 { fine.append(lo) }
+                        if abs(hi - bestPos) >= 0.005 { fine.append(hi) }
+                        samplePositions(fine, 0) {
+                            finishSweep()
                         }
                     }
                 }
 
-                step(0)
+                waitForRunningAndSweep(0)
             }
-
-            waitForRunningAndSweep(0)
         }
     }
 
-    private static func computeFullFrameLumaSharpness(_ pixelBuffer: CVPixelBuffer, rotationDegrees: Int = 90) -> Double {
+    /// Focus at normalized visual coordinates `(x, y)` in `[0, 1]` and lock the resulting lens position.
+    func focusAndLockAtVisualPoint(x: Double, y: Double, completion: ((Float?, Bool) -> Void)? = nil) {
+        onMain {
+            guard !self.isFocusingForCalibration else {
+                completion?(self.currentLensPosition, self.focusLocked)
+                return
+            }
+            self.isFocusingForCalibration = true
+            self.sessionQueue.async { [weak self] in
+                guard let self else { return }
+                guard let dev = self.activeDevice, dev.isFocusPointOfInterestSupported else {
+                    DispatchQueue.main.async {
+                        self.isFocusingForCalibration = false
+                        completion?(nil, false)
+                    }
+                    return
+                }
+                let rot = Int(self.shared.withLockUnchecked { $0.captureRotationAngle }.rounded())
+                guard let sp = CalibrationFocusROI.visualPointToSensorPoint(x: x, y: y, rotationDegrees: rot) else {
+                    DispatchQueue.main.async {
+                        self.isFocusingForCalibration = false
+                        completion?(nil, false)
+                    }
+                    return
+                }
+                do {
+                    try dev.lockForConfiguration()
+                    if dev.position == .back && dev.isAutoFocusRangeRestrictionSupported {
+                        dev.autoFocusRangeRestriction = .near
+                    }
+                    dev.focusPointOfInterest = CGPoint(x: sp.sx, y: sp.sy)
+                    if dev.isFocusModeSupported(.autoFocus) {
+                        dev.focusMode = .autoFocus
+                    } else if dev.isFocusModeSupported(.continuousAutoFocus) {
+                        dev.focusMode = .continuousAutoFocus
+                    }
+                    dev.unlockForConfiguration()
+                } catch {
+                    DispatchQueue.main.async {
+                        self.isFocusingForCalibration = false
+                        completion?(nil, false)
+                    }
+                    return
+                }
+
+                let deadline = Date().addingTimeInterval(1.2)
+                func waitAndLock() {
+                    if dev.isAdjustingFocus && Date() < deadline {
+                        self.sessionQueue.asyncAfter(deadline: .now() + 0.05) { waitAndLock() }
+                        return
+                    }
+                    let pos = max(0.0, min(1.0, dev.lensPosition))
+                    var locked = false
+                    do {
+                        try dev.lockForConfiguration()
+                        if dev.isLockingFocusWithCustomLensPositionSupported {
+                            dev.setFocusModeLocked(lensPosition: pos, completionHandler: nil)
+                            locked = true
+                        } else if dev.isFocusModeSupported(.locked) {
+                            dev.focusMode = .locked
+                            locked = true
+                        }
+                        dev.unlockForConfiguration()
+                    } catch {}
+                    DispatchQueue.main.async {
+                        self.currentLensPosition = pos
+                        self.focusLocked = locked
+                        self.focusSource = locked ? "point" : "auto"
+                        self.isFocusingForCalibration = false
+                        self.lastStatus = locked ? String(format: "Focus Locked %.2f", pos) : "Auto Focus"
+                        completion?(pos, locked)
+                    }
+                }
+
+                self.sessionQueue.asyncAfter(deadline: .now() + 0.12) { waitAndLock() }
+            }
+        }
+    }
+
+    /// Execute a Studio WebSocket `set_focus` command (`auto`, `platter`, `point`, or locked lens position).
+    func applyRemoteFocus(_ command: RemoteFocusCommand, completion: ((Float?, Bool, String) -> Void)? = nil) {
+        onMain {
+            switch command {
+            case .auto:
+                self.unlockFocus()
+                completion?(nil, false, "auto")
+            case .platter:
+                self.focusOnPlatter(forCalibration: false) { pos in
+                    completion?(pos, self.focusLocked, self.focusSource)
+                }
+            case .locked(let pos):
+                let clamped = max(0.0, min(1.0, pos))
+                guard let dev = self.activeDevice, dev.isLockingFocusWithCustomLensPositionSupported else {
+                    completion?(nil, false, "auto")
+                    return
+                }
+                do {
+                    try dev.lockForConfiguration()
+                    dev.setFocusModeLocked(lensPosition: clamped) { _ in
+                        DispatchQueue.main.async {
+                            self.currentLensPosition = clamped
+                            self.focusLocked = true
+                            self.focusSource = "manual"
+                            self.lastStatus = String(format: "Manual Focus %.2f", clamped)
+                            completion?(clamped, true, "manual")
+                        }
+                    }
+                    dev.unlockForConfiguration()
+                } catch {
+                    self.lastStatus = "Focus error: \(error.localizedDescription)"
+                    completion?(nil, false, "auto")
+                }
+            case .point(let x, let y):
+                self.focusAndLockAtVisualPoint(x: x, y: y) { pos, locked in
+                    completion?(pos, locked, locked ? "point" : "auto")
+                }
+            }
+        }
+    }
+
+    /// Execute a Studio WebSocket `set_exposure_bias` command in EV stops.
+    func applyRemoteExposureBias(_ evBias: Float) {
+        onMain {
+            guard evBias.isFinite, let dev = self.activeDevice else { return }
+            let clamped = max(dev.minExposureTargetBias, min(dev.maxExposureTargetBias, evBias))
+            guard dev.minExposureTargetBias < dev.maxExposureTargetBias else { return }
+            do {
+                try dev.lockForConfiguration()
+                dev.setExposureTargetBias(clamped) { _ in
+                    DispatchQueue.main.async {
+                        self.currentExposureBias = clamped
+                    }
+                }
+                dev.unlockForConfiguration()
+            } catch {
+                self.lastStatus = "EV error: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private static func computeFullFrameLumaSharpness(
+        _ pixelBuffer: CVPixelBuffer,
+        rotationDegrees: Int = 90,
+        forCalibration: Bool = true
+    ) -> Double {
         guard CVPixelBufferGetPlaneCount(pixelBuffer) >= 1 else { return 0.0 }
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
@@ -1517,7 +1711,9 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         let bpr = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
         guard width >= 16, height >= 16 else { return 0.0 }
 
-        let roi = CalibrationFocusROI.sensorRect(width: width, height: height, rotationDegrees: rotationDegrees)
+        let roi = forCalibration
+            ? CalibrationFocusROI.sensorRect(width: width, height: height, rotationDegrees: rotationDegrees)
+            : CalibrationFocusROI.platterSensorRect(width: width, height: height, rotationDegrees: rotationDegrees)
         let ptr = base.assumingMemoryBound(to: UInt8.self)
         var energy: Double = 0.0
         var count: Double = 0.0
@@ -2649,9 +2845,13 @@ extension PrecisionCameraController: AVCaptureVideoDataOutputSampleBufferDelegat
                     }
                 }
             }
-            let sampling = shared.withLockUnchecked { $0.focusSweepSampling }
-            if sampling {
-                let score = Self.computeFullFrameLumaSharpness(pixels, rotationDegrees: liveRotation)
+            let sweepInfo = shared.withLockUnchecked { ($0.focusSweepSampling, $0.focusSweepForCalibration) }
+            if sweepInfo.0 {
+                let score = Self.computeFullFrameLumaSharpness(
+                    pixels,
+                    rotationDegrees: liveRotation,
+                    forCalibration: sweepInfo.1
+                )
                 shared.withLockUnchecked { s in
                     s.focusSweepScoreAccum += score
                     s.focusSweepScoreCount += 1

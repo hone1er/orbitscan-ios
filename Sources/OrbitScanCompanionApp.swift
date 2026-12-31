@@ -47,6 +47,12 @@ final class AppModel: ObservableObject {
         camera.clockOffsetProvider = { [weak sync] in
             sync?.currentClockOffsetMs ?? 0
         }
+        sync.imuAvailableProvider = { [weak camera] in
+            camera?.isImuAvailable ?? false
+        }
+        sync.onImuStreamControl = { [weak camera] enabled, rateHz, onSample in
+            camera?.setHighRateImuStream(enabled: enabled, rateHz: rateHz, onSample: onSample)
+        }
         ignoreRemoteShutter()
         link.beforeOpenScanner = { [weak self] done in
             guard let self, self.cameraIsOpen else { return done() }
@@ -68,10 +74,10 @@ final class AppModel: ObservableObject {
         sync.$needsProject.removeDuplicates().filter { $0 }
             .sink { [weak self] _ in self?.path = [] }.store(in: &watchers)
         sync.$wantsConnection.combineLatest($cameraIsOpen, $calibrationIsOpen, sync.uploads.$isSending)
-            .combineLatest(autoScanActive)
-            .map { state, scanning in
+            .combineLatest(autoScanActive, sync.$imuStreamActive)
+            .map { state, scanning, imuStreaming in
                 let (wanted, camera, calibrating, sending) = state
-                return scanning || camera || calibrating || (wanted && sending)
+                return scanning || camera || calibrating || imuStreaming || (wanted && sending)
             }
             .removeDuplicates()
             // The screen locking would stop the camera, or the sending, in the middle.

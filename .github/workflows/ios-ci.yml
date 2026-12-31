@@ -98,6 +98,11 @@ jobs:
           swiftc Sources/ContinuousSweepSupport.swift Tests/ContinuousSweepCheck/main.swift -o "$RUNNER_TEMP/continuous-sweep-check"
           "$RUNNER_TEMP/continuous-sweep-check"
 
+      - name: IMU vibration stream checks (command parsing, unit conversions, timestamp mapping, batch buffer)
+        run: |
+          swiftc Sources/ImuStreamSupport.swift Tests/ImuStreamCheck/main.swift -o "$RUNNER_TEMP/imu-stream-check"
+          "$RUNNER_TEMP/imu-stream-check"
+
       - name: Validate Info.plist
         run: plutil -lint Info.plist
 

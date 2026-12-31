@@ -59,6 +59,8 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     @Published private(set) var rigCalibrationRun: RigCalibrationRunState?
     /// True while this iPhone is attached to the dedicated `/ws/_rig_calibration` channel.
     @Published private(set) var isOnCalibrationChannel = false
+    /// True while Studio requested high-rate 100 Hz IMU streaming for arm vibration calibration.
+    @Published private(set) var imuStreamActive = false
     /// False for older Studio versions, which have no live view.
     @Published private(set) var studioSupportsLiveView = false
     @Published private(set) var studioScanName: String?
@@ -128,6 +130,10 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     var onCapturePhotoRequest: ((RemoteCaptureRequest, Double, CaptureTarget) -> Void)?
     /// Dedicated non-project calibration photo trigger (NEVER writes to UploadQueue or any project).
     var onRigCalibrationCapture: ((RemoteCaptureRequest, Double) -> Void)?
+    /// Reports whether CoreMotion device motion is available for high-rate vibration calibration.
+    var imuAvailableProvider: (() -> Bool)?
+    /// Toggles high-rate CoreMotion IMU sampling on the single shared `CMMotionManager`.
+    var onImuStreamControl: ((Bool, Int, ((ImuSample) -> Void)?) -> Void)?
     /// Every message Studio sends about the open project, on the main thread.
     let studioEvents = PassthroughSubject<(type: String, message: JSON), Never>()
 
@@ -221,6 +227,10 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     private var lastExposureBias = 0.0
     private var batteryObservers: [NSObjectProtocol] = []
     private var cameraStateWork: DispatchWorkItem?
+    private let imuBuffer = ImuBatchBuffer()
+    private var imuFlushTimer: Timer?
+    private var imuWatchdog: DispatchWorkItem?
+    private var imuStreamRunId = ""
     private let lock = NSLock()
 
     override init() {
@@ -949,6 +959,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
 
     /// Ask iOS for a little more time to finish sending. Anything left is sent when the app is next opened.
     func appEnteredBackground() {
+        stopImuStream()
         stopContinuousSweep(reason: .backgrounded)
         if wantsConnection { noteConnection("App left the screen or iPhone locked") }
         guard uploads.waitingCount > 0, backgroundTask == .invalid else { return }
@@ -1022,6 +1033,7 @@ final class OrbitSyncManager: NSObject, ObservableObject {
     }
 
     private func closeSocket() {
+        stopImuStream()
         stopContinuousSweep(reason: .disconnected)
         connectionAttempt += 1
         reconnectWork?.cancel()
@@ -1413,6 +1425,8 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             "supports_live_view": true,
             "supports_continuous_sweep": true,
             "calibration_channel_supported": true,
+            "imu_available": imuAvailableProvider?() ?? false,
+            "imu_source": ImuBatchBuffer.wireSource,
             "instance_id": instanceId,
         ]
         helloPayload.merge(currentBatteryFields()) { _, new in new }
@@ -1626,6 +1640,8 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             "ready": cameraIsOpen,
             "supports_continuous_sweep": true,
             "calibration_channel_supported": true,
+            "imu_available": imuAvailableProvider?() ?? false,
+            "imu_source": ImuBatchBuffer.wireSource,
             "continuous_sweep_active": activeContinuousSweepId != nil,
             "sensor_mode": lastSensorModeWire,
             "truedepth_available": lastTrueDepthAvailable,
@@ -1647,6 +1663,50 @@ final class OrbitSyncManager: NSObject, ObservableObject {
         ]
         statusPayload.merge(currentBatteryFields()) { _, new in new }
         sendJSON(statusPayload)
+    }
+
+    // MARK: - High-Rate IMU Streaming (Main Thread)
+
+    private func startImuStream(rateHz: Int, runId: String) {
+        stopImuStream()
+        guard isConnected, (imuAvailableProvider?() ?? false) else { return }
+        imuStreamRunId = runId
+        imuStreamActive = true
+        imuBuffer.clear()
+        onImuStreamControl?(true, rateHz) { [weak self] sample in
+            self?.imuBuffer.append(sample)
+        }
+        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            guard self.isConnected, self.imuStreamActive else {
+                self.stopImuStream()
+                return
+            }
+            let batch = self.imuBuffer.drainBatch()
+            guard !batch.isEmpty else { return }
+            self.sendJSON(ImuBatchBuffer.makeBatchPayload(runId: self.imuStreamRunId, samples: batch))
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        imuFlushTimer = timer
+        let watchdog = DispatchWorkItem { [weak self] in
+            self?.stopImuStream()
+        }
+        imuWatchdog = watchdog
+        DispatchQueue.main.asyncAfter(deadline: .now() + ImuBatchBuffer.watchdogTimeoutSeconds, execute: watchdog)
+    }
+
+    func stopImuStream() {
+        imuWatchdog?.cancel()
+        imuWatchdog = nil
+        imuFlushTimer?.invalidate()
+        imuFlushTimer = nil
+        let wasActive = imuStreamActive
+        imuStreamActive = false
+        if wasActive {
+            onImuStreamControl?(false, ImuStreamCommand.defaultRateHz, nil)
+        }
+        imuBuffer.clear()
+        imuStreamRunId = ""
     }
 
     // MARK: - Continuous Sweep Lifecycle (Main Thread)
@@ -2298,6 +2358,15 @@ final class OrbitSyncManager: NSObject, ObservableObject {
             let sweepId = msg["sweep_id"] as? String
             DispatchQueue.main.async {
                 self.stopContinuousSweep(reason: .remoteStop, matchingSweepId: sweepId)
+            }
+        } else if type == "imu_stream_control",
+                  let cmd = ImuStreamCommand.parse(wsPayload: msg) {
+            DispatchQueue.main.async {
+                if cmd.enabled {
+                    self.startImuStream(rateHz: cmd.rateHz, runId: cmd.runId)
+                } else {
+                    self.stopImuStream()
+                }
             }
         } else if type == "set_torch", let enabled = msg["enabled"] as? Bool {
             DispatchQueue.main.async {

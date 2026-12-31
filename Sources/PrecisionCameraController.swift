@@ -241,6 +241,13 @@ final class PrecisionCameraController: NSObject, ObservableObject {
     private let photoOutput = AVCapturePhotoOutput()
     private let depthDataOutput = AVCaptureDepthDataOutput()
     private let motionManager = CMMotionManager()
+    private let motionQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "org.orbitscan.ios.motion"
+        q.maxConcurrentOperationCount = 1
+        q.qualityOfService = .userInteractive
+        return q
+    }()
 
     /// Receives small JPEG pictures for Studio's live view. Photos never go through this path.
     var onLiveFrame: ((Data) -> Void)?
@@ -270,6 +277,9 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         /// The newest zoom asked for. Pinching asks faster than the camera answers, so older ones are skipped.
         var wantedZoom: (lens: CameraLens, lensZoom: Double)?
         var latestMotion = MotionTelemetry()
+        var imuStreamHandler: ((ImuSample) -> Void)?
+        var imuTimestampMapper = ImuTimestampMapper()
+        var lastUiMotionPublishAt: CFTimeInterval = 0
         var currentLens = CameraLens.wide
         var currentZoomFactor = 1.0
         var cachedIntrinsics: [[Double]]?
@@ -430,36 +440,83 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         ) ?? Int64((nowSec * 1000.0).rounded())
     }
 
+    var isImuAvailable: Bool {
+        motionManager.isDeviceMotionAvailable
+    }
+
+    func setHighRateImuStream(enabled: Bool, rateHz: Int = 100, onSample: ((ImuSample) -> Void)? = nil) {
+        guard motionManager.isDeviceMotionAvailable else { return }
+        let clampedHz = max(ImuStreamCommand.minRateHz, min(ImuStreamCommand.maxRateHz, rateHz))
+        shared.withLockUnchecked { state in
+            state.imuStreamHandler = enabled ? onSample : nil
+            state.imuTimestampMapper.reset()
+        }
+        motionManager.deviceMotionUpdateInterval = enabled ? (1.0 / Double(clampedHz)) : 0.06
+        if !motionManager.isDeviceMotionActive {
+            startMotionUpdates()
+        }
+    }
+
     private func startMotionUpdates() {
         guard motionManager.isDeviceMotionAvailable else { return }
         motionManager.deviceMotionUpdateInterval = 0.06
-        motionManager.startDeviceMotionUpdates(using: .xArbitraryZVertical, to: .main) { [weak self] dm, _ in
+        motionManager.startDeviceMotionUpdates(using: .xArbitraryZVertical, to: motionQueue) { [weak self] dm, _ in
             guard let self = self, let dm = dm else { return }
-            let g = dm.gravity
-            let elev = Int(round(asin(min(1.0, max(0.0, abs(g.z)))) * 180.0 / .pi))
-            let radToDeg = 180.0 / Double.pi
-            let r = dm.attitude.rotationMatrix
-            let sign = (self.activeLens == .front) ? 1.0 : -1.0
-            let camX = sign * r.m13
-            let camY = sign * r.m23
-            let az = hypot(camX, camY) >= 0.08
-                ? (atan2(camY, camX) * radToDeg + 360.0).truncatingRemainder(dividingBy: 360.0)
-                : self.motion.cameraAzimuthDeg
-            let updatedMotion = MotionTelemetry(
-                gravityX: g.x,
-                gravityY: g.y,
-                gravityZ: g.z,
-                pitchDeg: dm.attitude.pitch * radToDeg,
-                rollDeg: dm.attitude.roll * radToDeg,
-                yawDeg: dm.attitude.yaw * radToDeg,
-                cameraAzimuthDeg: az,
-                tiltElevationDeg: elev,
-                uprightAngle: Horizon.uprightAngle(
-                    cameraAngle: Double(self.captureRotationAngle), isFront: self.activeLens == .front
+            let nowMono = CACurrentMediaTime()
+            let serverNowMs = Date().timeIntervalSince1970 * 1000.0 + (self.clockOffsetProvider?() ?? 0.0)
+
+            let imuWork: (((ImuSample) -> Void), ImuSample)? = self.shared.withLockUnchecked { state in
+                guard let handler = state.imuStreamHandler else { return nil }
+                let tsMs = state.imuTimestampMapper.map(hardwareSeconds: dm.timestamp, serverNowMs: serverNowMs)
+                guard let sample = ImuSample.fromCoreMotion(
+                    timestampMs: tsMs,
+                    rotXRadS: dm.rotationRate.x,
+                    rotYRadS: dm.rotationRate.y,
+                    rotZRadS: dm.rotationRate.z,
+                    accXG: dm.userAcceleration.x,
+                    accYG: dm.userAcceleration.y,
+                    accZG: dm.userAcceleration.z
+                ) else { return nil }
+                return (handler, sample)
+            }
+            if let (handler, sample) = imuWork {
+                handler(sample)
+            }
+
+            let updatedMotion: MotionTelemetry? = self.shared.withLockUnchecked { state in
+                guard nowMono - state.lastUiMotionPublishAt >= 0.055 else { return nil }
+                let g = dm.gravity
+                let elev = Int(round(asin(min(1.0, max(0.0, abs(g.z)))) * 180.0 / .pi))
+                let radToDeg = 180.0 / Double.pi
+                let r = dm.attitude.rotationMatrix
+                let sign = (state.currentLens == .front) ? 1.0 : -1.0
+                let camX = sign * r.m13
+                let camY = sign * r.m23
+                let az = hypot(camX, camY) >= 0.08
+                    ? (atan2(camY, camX) * radToDeg + 360.0).truncatingRemainder(dividingBy: 360.0)
+                    : state.latestMotion.cameraAzimuthDeg
+                let nextMotion = MotionTelemetry(
+                    gravityX: g.x,
+                    gravityY: g.y,
+                    gravityZ: g.z,
+                    pitchDeg: dm.attitude.pitch * radToDeg,
+                    rollDeg: dm.attitude.roll * radToDeg,
+                    yawDeg: dm.attitude.yaw * radToDeg,
+                    cameraAzimuthDeg: az,
+                    tiltElevationDeg: elev,
+                    uprightAngle: Horizon.uprightAngle(
+                        cameraAngle: Double(state.captureRotationAngle), isFront: state.currentLens == .front
+                    )
                 )
-            )
-            self.motion = updatedMotion
-            self.shared.withLockUnchecked { $0.latestMotion = updatedMotion }
+                state.latestMotion = nextMotion
+                state.lastUiMotionPublishAt = nowMono
+                return nextMotion
+            }
+            if let updatedMotion {
+                DispatchQueue.main.async { [weak self] in
+                    self?.motion = updatedMotion
+                }
+            }
         }
     }
 

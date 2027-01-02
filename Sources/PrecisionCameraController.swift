@@ -557,6 +557,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
                     self.activeLens = previousLens
                     self.zoomFactor = previousZoom
                     self.isSwitchingLens = false
+                    self.pendingRemoteZoom = nil
                     self.show(text)
                 }
             }
@@ -575,6 +576,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
                     self.lidarAvailable = false
                     self.depthHardwarePresent = false
                     self.isSwitchingLens = false
+                    self.pendingRemoteZoom = nil
                     self.isRunning = false
                 }
                 return
@@ -597,6 +599,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
                     guard onlyWhenIdle else {
                         self.lastStatus = "Camera unavailable"
                         self.isSwitchingLens = false
+                        self.pendingRemoteZoom = nil
                         self.isRunning = false
                         return
                     }
@@ -721,6 +724,10 @@ final class PrecisionCameraController: NSObject, ObservableObject {
                 self.followRotation()
                 self.syncLiveCameraReadouts()
                 self.startTelemetryTimer()
+                if let queuedZoom = self.pendingRemoteZoom {
+                    self.pendingRemoteZoom = nil
+                    self.setRemoteZoom(queuedZoom)
+                }
             }
         }
     }
@@ -746,6 +753,7 @@ final class PrecisionCameraController: NSObject, ObservableObject {
     private static let stillSaving = "Still saving the last photos. Try again in a moment."
 
     private var noticeTime = 0.0
+    private var pendingRemoteZoom: Double?
 
     private func show(_ text: String) {
         lastStatus = text
@@ -790,13 +798,25 @@ final class PrecisionCameraController: NSObject, ObservableObject {
         }
     }
 
-    /// A zoom asked for in Studio, as the user reads it. Takes the lens that has a button for it.
+    /// A zoom asked for in Studio or by an AI agent, as the user reads it.
+    /// Switches physical rear lenses for `<1.0×` ultra-wide and `>= telephoto` zooms, preserves exact
+    /// continuous zoom precision on the target lens, and queues updates arriving mid-lens-switch.
     func setRemoteZoom(_ requestedZoom: Double) {
-        guard requestedZoom.isFinite, !isCapturingBracket, !isContinuousSweepActive, !isSwitchingLens else { return }
-        if let stop = zoomStops.first(where: { CameraZoom.isSame($0.zoom, requestedZoom) }) {
-            select(stop)
-        } else {
-            setLensZoom(requestedZoom / Self.fullViewZoom(of: activeLens))
+        guard requestedZoom.isFinite, !isCapturingBracket, !isContinuousSweepActive else { return }
+        if isSwitchingLens {
+            pendingRemoteZoom = requestedZoom
+            return
+        }
+        let target = CameraZoom.remoteTarget(
+            requestedZoom: requestedZoom,
+            activeLens: activeLens,
+            stops: zoomStops,
+            lensZooms: Self.rearLensZooms
+        )
+        if target.lens == activeLens {
+            setLensZoom(target.lensZoom)
+            rememberZoomByHand()
+        } else if switchLens(to: target.lens, lensZoom: target.lensZoom) {
             rememberZoomByHand()
         }
     }

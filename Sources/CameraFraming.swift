@@ -183,6 +183,39 @@ enum CameraZoom {
 
     static func isSame(_ a: Double, _ b: Double) -> Bool { abs(a - b) < 0.05 }
 
+    /// Pick the physical lens and per-lens zoom factor for a continuous Studio/AI zoom request.
+    /// Switches to `.ultraWide` below wide `1.0×` (e.g. `0.86×` -> `.ultraWide` `1.72×`), switches to
+    /// `.telephoto` at or above its native stop (e.g. `3.60×` -> `.telephoto` `1.20×`), and keeps
+    /// exact continuous precision on the chosen lens without ±0.05 button snapping.
+    static func remoteTarget(
+        requestedZoom: Double,
+        activeLens: CameraLens,
+        stops: [ZoomStop],
+        lensZooms: [CameraLens: Double]
+    ) -> (lens: CameraLens, lensZoom: Double) {
+        let fallbackLens: CameraLens = activeLens == .front ? .front : .wide
+        guard requestedZoom.isFinite, requestedZoom > 0 else {
+            return (fallbackLens, 1.0)
+        }
+        if activeLens == .front {
+            let frontBase = max(0.01, lensZooms[.front] ?? 1.0)
+            return (.front, max(1.0, requestedZoom / frontBase))
+        }
+        let wideZoom = max(0.01, lensZooms[.wide] ?? 1.0)
+        if let uwStop = stops.first(where: { $0.lens == .ultraWide }),
+           requestedZoom < wideZoom - 0.005 {
+            let uwBase = max(0.01, lensZooms[.ultraWide] ?? uwStop.zoom)
+            return (.ultraWide, max(1.0, requestedZoom / uwBase))
+        }
+        if let teleStop = stops.first(where: { $0.lens == .telephoto }) {
+            let teleBase = max(0.01, lensZooms[.telephoto] ?? teleStop.zoom)
+            if requestedZoom >= teleBase - 0.005 {
+                return (.telephoto, max(1.0, requestedZoom / teleBase))
+            }
+        }
+        return (.wide, max(1.0, requestedZoom / wideZoom))
+    }
+
     private static func rounded(_ value: Double) -> Double { (value * 10).rounded() / 10 }
 }
 

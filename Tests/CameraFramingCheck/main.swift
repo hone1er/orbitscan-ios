@@ -168,4 +168,51 @@ let landRightMeta = CaptureTelemetry.depthMetadataDictionary(
 check((landRightMeta["orientation"] as? Int) == 3 && (landRightMeta["captureRotationAngle"] as? Int) == 180,
       "landscape-right depth_meta emits EXIF 3 and captureRotationAngle 180")
 
+// MARK: Continuous Remote Zoom Lens Routing (Build 8)
+
+let tripleStops = CameraZoom.rearStops(ultraWide: 0.5, telephoto: 3.0, wideLimit: 4.0)
+let tripleZooms: [CameraLens: Double] = [.wide: 1.0, .ultraWide: 0.5, .telephoto: 3.0]
+let wideOnlyStops = CameraZoom.rearStops(ultraWide: nil, telephoto: nil, wideLimit: 4.0)
+let wideOnlyZooms: [CameraLens: Double] = [.wide: 1.0]
+
+func approxEq(_ a: Double, _ b: Double, _ tol: Double = 1e-6) -> Bool { abs(a - b) <= tol }
+
+let r086 = CameraZoom.remoteTarget(requestedZoom: 0.86, activeLens: .wide, stops: tripleStops, lensZooms: tripleZooms)
+check(r086.lens == .ultraWide && approxEq(r086.lensZoom, 1.72), "0.86x from wide routes to ultraWide 1.72x")
+
+let r050 = CameraZoom.remoteTarget(requestedZoom: 0.50, activeLens: .wide, stops: tripleStops, lensZooms: tripleZooms)
+check(r050.lens == .ultraWide && approxEq(r050.lensZoom, 1.0), "0.50x from wide routes to ultraWide 1.0x")
+
+let r030 = CameraZoom.remoteTarget(requestedZoom: 0.30, activeLens: .wide, stops: tripleStops, lensZooms: tripleZooms)
+check(r030.lens == .ultraWide && approxEq(r030.lensZoom, 1.0), "0.30x clamps safely to ultraWide 1.0x")
+
+let rNoUW = CameraZoom.remoteTarget(requestedZoom: 0.86, activeLens: .wide, stops: wideOnlyStops, lensZooms: wideOnlyZooms)
+check(rNoUW.lens == .wide && approxEq(rNoUW.lensZoom, 1.0), "0.86x without ultraWide stays at wide 1.0x")
+
+let rBack100 = CameraZoom.remoteTarget(requestedZoom: 1.0, activeLens: .ultraWide, stops: tripleStops, lensZooms: tripleZooms)
+check(rBack100.lens == .wide && approxEq(rBack100.lensZoom, 1.0), "1.0x from ultraWide switches back to wide 1.0x")
+
+let rBack137 = CameraZoom.remoteTarget(requestedZoom: 1.37, activeLens: .ultraWide, stops: tripleStops, lensZooms: tripleZooms)
+check(rBack137.lens == .wide && approxEq(rBack137.lensZoom, 1.37), "1.37x from ultraWide switches back to wide 1.37x exact")
+
+for z in [1.04, 1.73, 2.42] {
+    let rw = CameraZoom.remoteTarget(requestedZoom: z, activeLens: .wide, stops: tripleStops, lensZooms: tripleZooms)
+    check(rw.lens == .wide && approxEq(rw.lensZoom, z), "\(z)x stays exact on wide without ±0.05 button snapping")
+}
+
+let r300 = CameraZoom.remoteTarget(requestedZoom: 3.0, activeLens: .wide, stops: tripleStops, lensZooms: tripleZooms)
+check(r300.lens == .telephoto && approxEq(r300.lensZoom, 1.0), "3.0x routes to telephoto 1.0x")
+
+let r360 = CameraZoom.remoteTarget(requestedZoom: 3.6, activeLens: .wide, stops: tripleStops, lensZooms: tripleZooms)
+check(r360.lens == .telephoto && approxEq(r360.lensZoom, 1.2), "3.6x routes to telephoto 1.2x")
+
+let rFront = CameraZoom.remoteTarget(requestedZoom: 1.5, activeLens: .front, stops: wideOnlyStops, lensZooms: wideOnlyZooms)
+check(rFront.lens == .front && approxEq(rFront.lensZoom, 1.5), "1.5x on front camera stays on front 1.5x")
+
+let rNan = CameraZoom.remoteTarget(requestedZoom: .nan, activeLens: .wide, stops: tripleStops, lensZooms: tripleZooms)
+check(rNan.lens == .wide && approxEq(rNan.lensZoom, 1.0), "NaN zoom falls back safely to wide 1.0x")
+
+let rNeg = CameraZoom.remoteTarget(requestedZoom: -1.0, activeLens: .front, stops: wideOnlyStops, lensZooms: wideOnlyZooms)
+check(rNeg.lens == .front && approxEq(rNeg.lensZoom, 1.0), "-1.0 zoom on front falls back safely to front 1.0x")
+
 print("All camera framing checks passed.")
